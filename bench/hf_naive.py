@@ -12,8 +12,8 @@ import torch
 from safetensors.torch import save_file
 from transformers import AutoConfig, AutoModel
 
-from common import (Monitor, clear_dir, env_info, layer_ids, load_tokens,
-                    nvtx_pop, nvtx_push, profiler_start, profiler_stop,
+from common import (Monitor, clear_dir, device_sync, env_info, layer_ids, load_tokens,
+                    nvtx_pop, pick_device, nvtx_push, profiler_start, profiler_stop,
                     save_result, slug)
 
 
@@ -32,6 +32,8 @@ def main():
     ap.add_argument("--tag", default="")
     args = ap.parse_args()
 
+    device = pick_device()
+    print(f"device: {device}")
     tokens = load_tokens(args.model, args.seq_len, args.n_tokens)
     if args.max_tokens:
         tokens = tokens[: args.max_tokens // args.seq_len]
@@ -42,13 +44,14 @@ def main():
 
     cfg = AutoConfig.from_pretrained(args.model)
     layers = layer_ids(cfg.num_hidden_layers)
-    model = AutoModel.from_pretrained(args.model, torch_dtype=torch.bfloat16).cuda().eval()
+    model = AutoModel.from_pretrained(args.model, torch_dtype=torch.bfloat16).to(device).eval()
 
     mon = Monitor()
     gpu = mon.gpu_info()
 
     def step(i: int):
-        ids = torch.from_numpy(tokens[i : i + args.batch_size].astype(np.int64)).cuda()
+        # bf16 on MPS is supported on recent macOS
+        ids = torch.from_numpy(tokens[i : i + args.batch_size].astype(np.int64)).to(device)
         nvtx_push("forward")
         with torch.no_grad():
             hs = model(input_ids=ids, output_hidden_states=True).hidden_states
@@ -68,9 +71,10 @@ def main():
 
     for i in range(0, args.warmup_batches * args.batch_size, args.batch_size):
         step(i % n_seq)
-    torch.cuda.synchronize()
+    device_sync(device)
     clear_dir(out)
-    torch.cuda.reset_peak_memory_stats()
+    if device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
 
     bytes_written = 0
     excluded = 0.0
@@ -85,7 +89,7 @@ def main():
             tc = time.perf_counter()
             clear_dir(out)
             excluded += time.perf_counter() - tc
-    torch.cuda.synchronize()
+    device_sync(device)
     wall = time.perf_counter() - t0 - excluded
     profiler_stop(args.profile)
     mon.stop()
@@ -101,8 +105,9 @@ def main():
         "batch_size": args.batch_size,
         "wall_s": wall,
         "tokens_per_s": done_tokens / wall,
-        "torch_peak_alloc_gib": torch.cuda.max_memory_allocated() / 2**30,
-        "torch_peak_reserved_gib": torch.cuda.max_memory_reserved() / 2**30,
+        "device": device,
+        "torch_peak_alloc_gib": torch.cuda.max_memory_allocated() / 2**30 if device == "cuda" else 0.0,
+        "torch_peak_reserved_gib": torch.cuda.max_memory_reserved() / 2**30 if device == "cuda" else 0.0,
         "bytes_written": bytes_written,
         "disk_write_logical_mbps": bytes_written / wall / 1e6,
         **mon.summary(),

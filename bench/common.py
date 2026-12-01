@@ -52,22 +52,30 @@ class Monitor:
     """
 
     def __init__(self, interval: float = 0.1, gpu_index: int | None = None):
-        import pynvml
-
-        self.nv = pynvml
-        pynvml.nvmlInit()
-        if gpu_index is None:
-            vis = os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0]
-            gpu_index = int(vis) if vis.strip().isdigit() else 0
-        self.h = pynvml.nvmlDeviceGetHandleByIndex(gpu_index)
         self.interval = interval
         self.rows: list[dict] = []
         self._stop = threading.Event()
         self._t: threading.Thread | None = None
-        self.base_mem = pynvml.nvmlDeviceGetMemoryInfo(self.h).used
+        self.nv = None  # no NVML (e.g. Mac): only disk is sampled, GPU fields are zero
+        self.base_mem = 0
+        try:
+            import pynvml
+
+            pynvml.nvmlInit()
+            if gpu_index is None:
+                vis = os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0]
+                gpu_index = int(vis) if vis.strip().isdigit() else 0
+            self.h = pynvml.nvmlDeviceGetHandleByIndex(gpu_index)
+            self.nv = pynvml
+            self.base_mem = pynvml.nvmlDeviceGetMemoryInfo(self.h).used
+        except Exception:
+            pass
 
     def gpu_info(self) -> dict:
-        nv, h = self.nv, self.h
+        nv, h = self.nv, getattr(self, "h", None)
+        if nv is None:
+            return {"gpu_name": "no-nvml", "gpu_mem_total_gib": 0.0, "driver": "n/a",
+                    "pcie_gen_cur": 0, "pcie_gen_max": 0, "pcie_width_cur": 0, "pcie_width_max": 0}
         name = nv.nvmlDeviceGetName(h)
         info = {
             "gpu_name": name.decode() if isinstance(name, bytes) else name,
@@ -84,7 +92,7 @@ class Monitor:
         return info
 
     def _loop(self):
-        nv, h = self.nv, self.h
+        nv, h = self.nv, getattr(self, "h", None)
         last_io = psutil.disk_io_counters()
         last_t = time.perf_counter()
         t0 = last_t
@@ -93,13 +101,15 @@ class Monitor:
             now = time.perf_counter()
             io = psutil.disk_io_counters()
             dt = now - last_t
-            try:
-                tx = nv.nvmlDeviceGetPcieThroughput(h, nv.NVML_PCIE_UTIL_TX_BYTES) * 1e3
-                rx = nv.nvmlDeviceGetPcieThroughput(h, nv.NVML_PCIE_UTIL_RX_BYTES) * 1e3
-                util = nv.nvmlDeviceGetUtilizationRates(h).gpu
-                mem = nv.nvmlDeviceGetMemoryInfo(h).used
-            except nv.NVMLError:
-                continue
+            tx = rx = util = mem = 0
+            if nv is not None:
+                try:
+                    tx = nv.nvmlDeviceGetPcieThroughput(h, nv.NVML_PCIE_UTIL_TX_BYTES) * 1e3
+                    rx = nv.nvmlDeviceGetPcieThroughput(h, nv.NVML_PCIE_UTIL_RX_BYTES) * 1e3
+                    util = nv.nvmlDeviceGetUtilizationRates(h).gpu
+                    mem = nv.nvmlDeviceGetMemoryInfo(h).used
+                except nv.NVMLError:
+                    continue
             self.rows.append({
                 "t": now - t0,
                 "vram_used_gib": mem / 2**30,
@@ -149,12 +159,31 @@ class Monitor:
 
 def nvtx_push(name: str):
     import torch
-    torch.cuda.nvtx.range_push(name)
+    if torch.cuda.is_available():
+        torch.cuda.nvtx.range_push(name)
 
 
 def nvtx_pop():
     import torch
-    torch.cuda.nvtx.range_pop()
+    if torch.cuda.is_available():
+        torch.cuda.nvtx.range_pop()
+
+
+def pick_device() -> str:
+    import torch
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+def device_sync(device: str):
+    import torch
+    if device == "cuda":
+        torch.cuda.synchronize()
+    elif device == "mps":
+        torch.mps.synchronize()
 
 
 def profiler_start(enabled: bool):

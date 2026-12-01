@@ -3,6 +3,7 @@
 Both benchmark paths read the same cache, so tokenization is excluded from timing.
 """
 import argparse
+import os
 
 import numpy as np
 from datasets import load_dataset
@@ -43,7 +44,8 @@ def main():
     DATA_DIR.mkdir(exist_ok=True)
     path = token_cache_path(args.model, args.seq_len, args.n_tokens)
     np.save(path, arr)
-    print(f"Saved {arr.shape} to {path}")
+    print(f"Saved {arr.shape} to {path}", flush=True)
+    os._exit(0)  # streaming dataset threads can hang interpreter shutdown
 
 
 if __name__ == "__main__":
