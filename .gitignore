@@ -1,0 +1,7 @@
+.venv/
+data/
+out/
+docs/
+__pycache__/
+*.nsys-rep
+*.sqlite
