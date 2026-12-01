@@ -227,6 +227,14 @@ def save_result(name: str, result: dict, monitor: Monitor | None):
     print(json.dumps(result, indent=2))
 
 
+def fsync_path(path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def clear_dir(path: Path):
     for p in path.glob("*.safetensors"):
         p.unlink()

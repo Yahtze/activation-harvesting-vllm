@@ -12,7 +12,7 @@ import torch
 from safetensors.torch import save_file
 from transformers import AutoConfig, AutoModel
 
-from common import (Monitor, clear_dir, device_sync, env_info, layer_ids, load_tokens,
+from common import (Monitor, clear_dir, device_sync, env_info, fsync_path, layer_ids, load_tokens,
                     nvtx_pop, pick_device, nvtx_push, profiler_start, profiler_stop,
                     save_result, slug)
 
@@ -27,6 +27,8 @@ def main():
     ap.add_argument("--warmup-batches", type=int, default=3)
     ap.add_argument("--window", type=int, default=64, help="batches between untimed cleanups")
     ap.add_argument("--out-dir", default="out/hf")
+    ap.add_argument("--fsync", action=argparse.BooleanOptionalAction, default=True,
+                    help="fsync each shard so timing includes landing on disk")
     ap.add_argument("--keep", action="store_true", help="keep shards on disk")
     ap.add_argument("--profile", action="store_true", help="cudaProfilerStart/Stop around timed region")
     ap.add_argument("--tag", default="")
@@ -66,6 +68,8 @@ def main():
             {"hidden_states": host, "token_ids": torch.from_numpy(tokens[i : i + args.batch_size].astype(np.int64)).flatten()},
             str(out / f"{i:08d}.safetensors"),
         )
+        if args.fsync:
+            fsync_path(out / f"{i:08d}.safetensors")
         nvtx_pop()
         return host.numel() * host.element_size()
 
@@ -103,6 +107,7 @@ def main():
         "tokens": done_tokens,
         "seq_len": args.seq_len,
         "batch_size": args.batch_size,
+        "fsync": args.fsync,
         "wall_s": wall,
         "tokens_per_s": done_tokens / wall,
         "device": device,

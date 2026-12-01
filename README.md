@@ -25,6 +25,7 @@ Dry run first: add `--max-tokens 262144` to both bench scripts.
 
 - **Disk Volume:** 10M tokens x 3 layers x bf16 is ~123 GB for the 1B model and ~184 GB for the 3B. Files are deleted every window (untimed) unless `--keep` is passed, so only a window's worth is resident.
 - **Layer Ids:** id `k` = residual stream after `k` blocks = HF `hidden_states[k]` = vLLM `eagle_aux_hidden_state_layer_ids` entry `k`. `verify_parity.py` checks this empirically.
+- **fsync:** on by default for both paths (`--no-fsync` to disable), so timing includes data landing on disk rather than in the page cache. For vLLM the connector's own writes are not fsynced inside its threads; every file is fsynced after it appears, within the drain wait.
 - **Peak VRAM:** NVML device-wide used memory, sampled at 10 Hz. vLLM preallocates KV cache up to `--gpu-mem-util`, so its number reflects that setting, not the minimum need. Torch-allocator peak is also recorded for HF.
 - **PCIe:** NVML throughput counters (approximate, ~20 ms windows). Disk "Avg" is exact logical bytes over wall time; "Sys Peak" is system-wide from psutil.
 - **vLLM Constraints:** chunked prefill and prefix caching are disabled; one safetensors file per request; writes are async, so each window waits for files to land (drain time counted in wall clock and reported as `write_drain_s`).

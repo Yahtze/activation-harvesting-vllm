@@ -37,6 +37,8 @@ def main():
     ap.add_argument("--window", type=int, default=2048, help="requests per generate() call")
     ap.add_argument("--warmup-seqs", type=int, default=64)
     ap.add_argument("--out-dir", default="out/vllm")
+    ap.add_argument("--fsync", action=argparse.BooleanOptionalAction, default=True,
+                    help="fsync each output file so timing includes landing on disk")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--inproc", action="store_true",
                     help="VLLM_ENABLE_V1_MULTIPROCESSING=0 (required for --profile)")
@@ -52,7 +54,7 @@ def main():
     from vllm import LLM, SamplingParams
     from vllm.config.kv_transfer import KVTransferConfig
 
-    from common import (Monitor, clear_dir, env_info, layer_ids, load_tokens,
+    from common import (Monitor, clear_dir, env_info, fsync_path, layer_ids, load_tokens,
                         nvtx_pop, nvtx_push, profiler_start, profiler_stop,
                         save_result, slug)
 
@@ -109,6 +111,9 @@ def main():
         nvtx_push("wait_for_writes")
         t = time.perf_counter()
         wait_for_files(paths, min_bytes)
+        if args.fsync:
+            for p in paths:
+                fsync_path(p)
         drain = time.perf_counter() - t
         nvtx_pop()
         return paths, drain
@@ -147,6 +152,7 @@ def main():
         "seq_len": args.seq_len,
         "max_batched_tokens": args.max_batched_tokens,
         "gpu_mem_util": args.gpu_mem_util,
+        "fsync": args.fsync,
         "wall_s": wall,
         "write_drain_s": drain_total,
         "tokens_per_s": done_tokens / wall,
