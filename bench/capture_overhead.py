@@ -38,7 +38,7 @@ def worker(args):
     n_seq = min(len(tokens), args.max_tokens // args.seq_len)
     prompts = [{"prompt_token_ids": tokens[i].tolist()} for i in range(n_seq)]
     sp = SamplingParams(max_tokens=1)
-    llm = make_llm(args.model, args.config, layers, max_model_len=args.seq_len,
+    llm = make_llm(args.model, args.config, layers, max_model_len=args.seq_len + 1,
                    max_batched_tokens=args.max_batched_tokens, gpu_mem_util=args.gpu_mem_util)
 
     llm.generate(prompts[:64], sp, use_tqdm=False)  # warmup
@@ -64,6 +64,7 @@ def main():
     ap.add_argument("--gpu-mem-util", type=float, default=0.4)
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--config", choices=CONFIGS)
+    ap.add_argument("--only", help="comma-separated subset of configs to run (e.g. noop,d2h)")
     ap.add_argument("--out")
     args = ap.parse_args()
     if args.config:
@@ -71,10 +72,17 @@ def main():
 
     from statistics import median
 
+    configs = CONFIGS
+    if args.only:
+        configs = [c.strip() for c in args.only.split(",") if c.strip()]
+        bad = [c for c in configs if c not in CONFIGS]
+        if bad:
+            ap.error(f"unknown configs {bad}; choose from {CONFIGS}")
+
     res = {}
     out_dir = ROOT / "results"
     out_dir.mkdir(exist_ok=True)
-    for cfg in CONFIGS:
+    for cfg in configs:
         out = out_dir / f"overhead_{cfg}.json"
         cmd = [sys.executable, __file__, "--config", cfg, "--out", str(out),
                *[a for a in sys.argv[1:]]]
@@ -82,15 +90,19 @@ def main():
         res[cfg] = median(json.loads(out.read_text())["rates"])
 
     rows = ["| Config | Prefill Tokens/s | vs Plain | vs No-Op Connector |", "|---|---|---|---|"]
-    for cfg in CONFIGS:
-        vs_plain = f"{(1 - res[cfg] / res['plain']) * 100:+.2f}%"
-        vs_noop = f"{(1 - res[cfg] / res['noop']) * 100:+.2f}%"
+    for cfg in configs:
+        vs_plain = f"{(1 - res[cfg] / res['plain']) * 100:+.2f}%" if "plain" in res else "-"
+        vs_noop = f"{(1 - res[cfg] / res['noop']) * 100:+.2f}%" if "noop" in res else "-"
         rows.append(f"| {cfg} | {res[cfg]:,.0f} | {vs_plain} | {vs_noop} |")
     table = "\n".join(rows) + "\n"
     (out_dir / "capture_overhead.md").write_text(table)
     print(table)
-    worst = max((1 - res[c] / res["noop"]) for c in ("null", "d2h"))
-    print(f"Connector overhead (worst of null/d2h vs noop): {worst*100:.2f}%  "
+    gated = [c for c in ("null", "d2h") if c in res]
+    if "noop" not in res or not gated:
+        print("Gate skipped: needs noop and at least one of null/d2h.")
+        return
+    worst = max((1 - res[c] / res["noop"]) for c in gated)
+    print(f"Connector overhead (worst of {'/'.join(gated)} vs noop): {worst*100:.2f}%  "
           f"{'PASS' if worst < 0.03 else 'FAIL'} (<3%)")
 
 

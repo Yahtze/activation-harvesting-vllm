@@ -46,7 +46,8 @@ def main():
     ap.add_argument("--tag", default="")
     args = ap.parse_args()
 
-    if args.inproc or args.profile:
+    inproc = args.inproc or args.profile
+    if inproc:
         os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
 
     import torch
@@ -77,7 +78,7 @@ def main():
     llm = LLM(
         model=args.model,
         dtype="bfloat16",
-        max_model_len=args.seq_len,
+        max_model_len=args.seq_len + 1,
         max_num_batched_tokens=args.max_batched_tokens,
         max_num_seqs=max(1, args.max_batched_tokens // args.seq_len),
         enable_chunked_prefill=False,
@@ -107,6 +108,10 @@ def main():
         nvtx_push("vllm_generate")
         outs = llm.generate(prompts(lo, hi), sp, use_tqdm=False)
         nvtx_pop()
+        if inproc:
+            # In-process engine only steps inside generate(); the connector submits a
+            # request's save on the next step, so flush with one trailing request.
+            llm.generate(prompts(0, 1), sp, use_tqdm=False)
         paths = [o.kv_transfer_params["hidden_states_path"] for o in outs]
         nvtx_push("wait_for_writes")
         t = time.perf_counter()

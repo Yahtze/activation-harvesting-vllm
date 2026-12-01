@@ -30,7 +30,7 @@ def main():
 
     with tempfile.TemporaryDirectory() as tmp:
         llm = LLM(
-            model=args.model, dtype="bfloat16", max_model_len=args.seq_len,
+            model=args.model, dtype="bfloat16", max_model_len=args.seq_len + 1,
             enable_chunked_prefill=False, enable_prefix_caching=False, gpu_memory_utilization=0.4,
             speculative_config={"method": "extract_hidden_states", "num_speculative_tokens": 1,
                                 "draft_model_config": {"hf_config": {"eagle_aux_hidden_state_layer_ids": layers}}},
