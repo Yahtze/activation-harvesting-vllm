@@ -8,3 +8,4 @@ __pycache__/
 uv.lock
 .pytest_cache/
 results/overhead_*.json
+CLAUDE.md
