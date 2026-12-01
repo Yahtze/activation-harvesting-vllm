@@ -31,3 +31,18 @@ Dry run first: add `--max-tokens 262144` to both bench scripts.
 - **vLLM Constraints:** chunked prefill and prefix caching are disabled; one safetensors file per request; writes are async, so each window waits for files to land (drain time counted in wall clock and reported as `write_drain_s`).
 - **Profiling:** `--profile` brackets the timed region with `cudaProfilerStart/Stop`, and vLLM runs in-process (`VLLM_ENABLE_V1_MULTIPROCESSING=0`) so NVTX and the writer threads land in one trace. The HF path emits NVTX ranges `forward`, `d2h_copy`, `disk_write`; vLLM emits `vllm_generate`, `wait_for_writes`.
 - **Gap Analysis:** `profile/analyze_gaps.py` merges GPU kernel/memcpy intervals, lists idle gaps, and attributes them to overlapping DtoH copies, NVTX ranges, and OS write/fsync calls.
+
+## Sink Connector
+
+`harvest/sink_connector.py` is a `KVConnectorBase_V1` subclass modeled on `ExampleHiddenStatesConnector`. It replaces the per-request safetensors writer with one packed gather per step out of the paged hidden-state cache, then drops the result into a dummy sink. Load it with `kv_connector="SinkHiddenStatesConnector"`, `kv_connector_module_path="harvest.sink_connector"`.
+
+Sink modes (`kv_connector_extra_config={"sink_mode": ...}`): `noop` (no capture), `null` (GPU gather, discard), `d2h` (gather plus async D2H into a reusable pinned buffer, discard), `memory` (keep per-request tensors for tests).
+
+```bash
+uv run pytest tests -x -s                  # CUDA box; MODEL=... to override
+uv run python bench/capture_overhead.py    # results/capture_overhead.md, PASS/FAIL on <3%
+```
+
+- **Correctness:** bitwise equality against the stock connector on the same engine (one prompt per `generate()` call so batch shapes match), plus a tolerance check against HF. Bitwise equality with HF is not expected in bf16. The HF thresholds (cosine, relative L2) are initial guesses to be calibrated on first run.
+- **Overhead:** the 3% gate compares `null`/`d2h` against `noop` (the connector's own cost). Overhead against bare vLLM (`plain`) is reported alongside and includes the cost of vLLM's hidden-state cache writes.
+- **Chunked Prefill:** disabled, per the vLLM docs.

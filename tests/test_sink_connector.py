@@ -1,0 +1,72 @@
+"""Run on a CUDA box with vLLM: `uv run pytest tests -x -s`.
+
+Env: MODEL (default meta-llama/Llama-3.2-1B).
+"""
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("vllm")
+if not torch.cuda.is_available():
+    pytest.skip("CUDA required", allow_module_level=True)
+
+ROOT = Path(__file__).resolve().parent.parent
+MODEL = os.environ.get("MODEL", "meta-llama/Llama-3.2-1B")
+
+
+def run_worker(mode: str, out: Path):
+    env = {**os.environ, "PYTHONPATH": f"{ROOT}:{os.environ.get('PYTHONPATH', '')}"}
+    subprocess.run([sys.executable, str(ROOT / "tests" / "engine_worker.py"),
+                    "--mode", mode, "--model", MODEL, "--out", str(out)],
+                   check=True, env=env)
+    return torch.load(out)
+
+
+@pytest.fixture(scope="module")
+def stock(tmp_path_factory):
+    return run_worker("stock", tmp_path_factory.mktemp("stock") / "r.pt")
+
+
+@pytest.fixture(scope="module")
+def memory(tmp_path_factory):
+    return run_worker("memory", tmp_path_factory.mktemp("mem") / "r.pt")
+
+
+def test_shapes_are_packed_and_unpadded(memory):
+    for p, h in zip(memory["prompts"], memory["hidden"]):
+        assert h.shape[0] == len(p)
+        assert h.shape[1] == len(memory["layers"])
+
+
+def test_bitwise_identical_to_stock_connector(stock, memory):
+    assert memory["prompts"] == stock["prompts"]
+    for i, (a, b) in enumerate(zip(memory["hidden"], stock["hidden"])):
+        assert a.dtype == b.dtype and a.shape == b.shape, f"seq {i}"
+        assert torch.equal(a, b), f"seq {i}: max abs diff {(a.float() - b.float()).abs().max()}"
+
+
+def test_matches_hf_reference_within_tolerance(memory):
+    # bf16 kernels differ between vLLM and HF, so bitwise equality is not expected here.
+    from transformers import AutoModel
+    model = AutoModel.from_pretrained(MODEL, dtype=torch.bfloat16).cuda().eval()
+    for p, h in zip(memory["prompts"], memory["hidden"]):
+        with torch.no_grad():
+            hs = model(input_ids=torch.tensor([p]).cuda(), output_hidden_states=True).hidden_states
+        for j, k in enumerate(memory["layers"]):
+            ref = hs[k][0].float()
+            got = h[:, j].float().cuda()
+            cos = torch.nn.functional.cosine_similarity(got, ref, dim=-1)
+            rel = (got - ref).norm() / ref.norm()
+            assert cos.min() > 0.99 and cos.mean() > 0.999, f"layer {k}: cos min {cos.min()} mean {cos.mean()}"
+            assert rel < 0.05, f"layer {k}: rel L2 {rel}"
+
+
+@pytest.mark.parametrize("mode", ["noop", "null", "d2h"])
+def test_other_sink_modes_run(mode, tmp_path):
+    r = run_worker(mode, tmp_path / "r.pt")
+    if mode != "noop":
+        assert r["stats"]["tokens"] >= sum(len(p) for p in r["prompts"])
