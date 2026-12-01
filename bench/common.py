@@ -17,6 +17,13 @@ DATA_DIR = ROOT / "data"
 RESULTS_DIR = ROOT / "results"
 
 
+def results_dir(run: str | None) -> Path:
+    """Per-run output folder: results/<run>/ (label like 262k_qwen0.5b)."""
+    d = RESULTS_DIR / (run or "adhoc")
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def slug(model: str) -> str:
     return model.replace("/", "__")
 
@@ -218,11 +225,12 @@ def env_info() -> dict:
     return info
 
 
-def save_result(name: str, result: dict, monitor: Monitor | None):
-    RESULTS_DIR.mkdir(exist_ok=True)
+def save_result(name: str, result: dict, monitor: Monitor | None, run: str | None = None):
+    out = results_dir(run)
+    result = {"run": run or "adhoc", **result}
     if monitor and monitor.rows:
-        monitor.dump_csv(RESULTS_DIR / f"{name}_timeseries.csv")
-    with open(RESULTS_DIR / f"{name}.json", "w") as f:
+        monitor.dump_csv(out / f"{name}_timeseries.csv")
+    with open(out / f"{name}.json", "w") as f:
         json.dump(result, f, indent=2)
     print(json.dumps(result, indent=2))
 

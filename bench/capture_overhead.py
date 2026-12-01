@@ -66,6 +66,7 @@ def main():
     ap.add_argument("--config", choices=CONFIGS)
     ap.add_argument("--only", help="comma-separated subset of configs to run (e.g. noop,d2h)")
     ap.add_argument("--out")
+    ap.add_argument("--run", default="adhoc", help="results label: writes to results/<run>/")
     args = ap.parse_args()
     if args.config:
         return worker(args)
@@ -80,8 +81,8 @@ def main():
             ap.error(f"unknown configs {bad}; choose from {CONFIGS}")
 
     res = {}
-    out_dir = ROOT / "results"
-    out_dir.mkdir(exist_ok=True)
+    from common import results_dir
+    out_dir = results_dir(args.run)
     for cfg in configs:
         out = out_dir / f"overhead_{cfg}.json"
         cmd = [sys.executable, __file__, "--config", cfg, "--out", str(out),

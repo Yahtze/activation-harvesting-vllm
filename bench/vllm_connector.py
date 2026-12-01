@@ -36,7 +36,7 @@ def main():
     ap.add_argument("--writer-threads", type=int, default=8)
     ap.add_argument("--window", type=int, default=2048, help="requests per generate() call")
     ap.add_argument("--warmup-seqs", type=int, default=64)
-    ap.add_argument("--out-dir", default="out/vllm")
+    ap.add_argument("--out-dir", default="/tmp/harvest/vllm")
     ap.add_argument("--fsync", action=argparse.BooleanOptionalAction, default=True,
                     help="fsync each output file so timing includes landing on disk")
     ap.add_argument("--keep", action="store_true")
@@ -44,6 +44,7 @@ def main():
                     help="VLLM_ENABLE_V1_MULTIPROCESSING=0 (required for --profile)")
     ap.add_argument("--profile", action="store_true")
     ap.add_argument("--tag", default="")
+    ap.add_argument("--run", default="adhoc", help="results label: writes to results/<run>/")
     args = ap.parse_args()
 
     inproc = args.inproc or args.profile
@@ -167,7 +168,7 @@ def main():
         **gpu,
         **env_info(),
     }
-    save_result(f"{result['name']}_{slug(args.model)}", result, mon)
+    save_result(f"{result['name']}_{slug(args.model)}", result, mon, args.run)
 
 
 if __name__ == "__main__":

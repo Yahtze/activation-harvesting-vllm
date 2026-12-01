@@ -2,9 +2,12 @@
 import json
 from pathlib import Path
 
+import argparse
+
 from common import RESULTS_DIR
 
 COLS = [
+    ("Run", lambda r: r.get("run", "-")),
     ("Path", lambda r: r["name"]),
     ("Model", lambda r: r["model"].split("/")[-1]),
     ("Tokens", lambda r: f"{r['tokens']/1e6:.2f}M"),
@@ -18,7 +21,13 @@ COLS = [
 
 
 def main():
-    rows = [json.loads(p.read_text()) for p in sorted(RESULTS_DIR.glob("*.json"))]
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--run", help="only this results/<run>/ folder (default: all runs)")
+    args = ap.parse_args()
+    base = RESULTS_DIR / args.run if args.run else RESULTS_DIR
+    pattern = "*.json" if args.run else "*/*.json"
+    rows = [r for r in (json.loads(p.read_text()) for p in sorted(base.glob(pattern)))
+            if "tokens_per_s" in r and "name" in r]
     if not rows:
         raise SystemExit("No results found")
     g = rows[0]
@@ -32,7 +41,7 @@ def main():
     for r in rows:
         lines.append("| " + " | ".join(f(r) for _, f in COLS) + " |")
     text = "\n".join(lines) + "\n"
-    (RESULTS_DIR / "baseline_table.md").write_text(text)
+    (base / "baseline_table.md").write_text(text)
     print(text)
 
 

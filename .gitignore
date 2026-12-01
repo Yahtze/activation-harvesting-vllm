@@ -1,11 +1,11 @@
 .venv/
 data/
 out/
+results/
 docs/
 __pycache__/
 *.nsys-rep
 *.sqlite
 uv.lock
 .pytest_cache/
-results/overhead_*.json
 CLAUDE.md

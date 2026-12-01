@@ -26,12 +26,13 @@ def main():
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--warmup-batches", type=int, default=3)
     ap.add_argument("--window", type=int, default=64, help="batches between untimed cleanups")
-    ap.add_argument("--out-dir", default="out/hf")
+    ap.add_argument("--out-dir", default="/tmp/harvest/hf")
     ap.add_argument("--fsync", action=argparse.BooleanOptionalAction, default=True,
                     help="fsync each shard so timing includes landing on disk")
     ap.add_argument("--keep", action="store_true", help="keep shards on disk")
     ap.add_argument("--profile", action="store_true", help="cudaProfilerStart/Stop around timed region")
     ap.add_argument("--tag", default="")
+    ap.add_argument("--run", default="adhoc", help="results label: writes to results/<run>/")
     args = ap.parse_args()
 
     device = pick_device()
@@ -119,7 +120,7 @@ def main():
         **gpu,
         **env_info(),
     }
-    save_result(f"{result['name']}_{slug(args.model)}", result, mon)
+    save_result(f"{result['name']}_{slug(args.model)}", result, mon, args.run)
 
 
 if __name__ == "__main__":

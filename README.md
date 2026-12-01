@@ -13,10 +13,10 @@ uv run python bench/prep_corpus.py --model $M          # once per tokenizer
 uv run python bench/verify_parity.py --model $M        # HF vs vLLM layer agreement
 uv run python bench/hf_naive.py --model $M
 uv run python bench/vllm_connector.py --model $M
-uv run python bench/report.py                          # results/baseline_table.md
+uv run python bench/report.py --run <label>            # results/<label>/baseline_table.md
 
-profile/nsys_run.sh hf   $M                            # results/nsys/hf_naive.nsys-rep + gap report
-profile/nsys_run.sh vllm $M
+RUN=<label> profile/nsys_run.sh hf $M                 # results/<label>/nsys/hf_naive.nsys-rep + gap report
+RUN=<label> profile/nsys_run.sh vllm $M
 ```
 
 Dry run first: add `--max-tokens 262144` to both bench scripts.
@@ -40,7 +40,7 @@ Sink modes (`kv_connector_extra_config={"sink_mode": ...}`): `noop` (no capture)
 
 ```bash
 uv run pytest tests -x -s                  # CUDA box; MODEL=... to override
-uv run python bench/capture_overhead.py    # results/capture_overhead.md, PASS/FAIL on <3%
+uv run python bench/capture_overhead.py    # results/<run>/capture_overhead.md, PASS/FAIL on <3%
 ```
 
 - **Correctness:** bitwise equality against the stock connector on the same engine (one prompt per `generate()` call so batch shapes match), plus a tolerance check against HF. Bitwise equality with HF is not expected in bf16. The HF thresholds (cosine, relative L2) are initial guesses to be calibrated on first run.
