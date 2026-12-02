@@ -46,3 +46,24 @@ uv run python bench/capture_overhead.py    # results/<run>/capture_overhead.md, 
 - **Correctness:** bitwise equality against the stock connector on the same engine (one prompt per `generate()` call so batch shapes match), plus a tolerance check against HF. Bitwise equality with HF is not expected in bf16. The HF thresholds (cosine, relative L2) are initial guesses to be calibrated on first run.
 - **Overhead:** the 3% gate compares `null`/`d2h` against `noop` (the connector's own cost). Overhead against bare vLLM (`plain`) is reported alongside and includes the cost of vLLM's hidden-state cache writes.
 - **Chunked Prefill:** disabled, per the vLLM docs.
+
+## SAE Training From Shards
+
+Two SAEs (same data, hyperparameters, init seed) trained on bf16 shards vs fp8/int8 shards, then scored on held-out text against the bf16 HF model. Standard ReLU + L1 SAE in `sae/` (no SAELens: it cannot read our shard format, and a fixed-L0 TopK SAE would hide any L0 drift).
+
+```bash
+M=Qwen/Qwen2.5-0.5B RUN=50m_qwen0.5b_sae
+uv run python bench/prep_corpus.py --model $M --n-tokens 60000000          # 50M train + tail for eval
+uv run python bench/sae_pipeline.py --model $M --run $RUN --arms bf16,bf16_s1,fp8 --keep-last
+uv run python bench/sae_eval.py --run $RUN --arms bf16,bf16_s1,fp8          # sae_fidelity.md
+uv run python bench/sae_roofline.py --run $RUN --arms bf16,fp8              # sae_roofline.md
+for a in bf16 fp8; do                                                       # before/after traces
+  RUN=$RUN NAME=sae_$a profile/nsys_run.sh sae $M 1000000 --shard-dir /tmp/harvest/sae_shards/$a --drop-cache --tag _$a
+done
+uv run python bench/sae_report.py --run $RUN                                # sae_report.md
+```
+
+- **Windows:** the pipeline captures 10M-token windows (one layer, 50% depth), trains one pass, deletes them. Disk peak is one window (about 18 GB bf16), not 50M tokens (about 90 GB).
+- **Eval:** Loss Recovered = (CE_zero - CE_spliced) / (CE_zero - CE_clean) with zero ablation. The first token of each sequence is never spliced and is excluded from activation metrics (massive-norm sink activation). Training instead masks rows with norm > 8x the median, because shards carry no position.
+- **Match Criteria:** |dL0|/L0 <= 5% and |dLoss Recovered| <= 0.005 vs bf16, with `bf16_s1` (different init seed) as the noise floor.
+- **Roofline:** `sae_roofline.py` measures matmul, HBM, pinned H2D and cold disk read bandwidth, and bounds tokens/s by compute, HBM, H2D and disk.
