@@ -6,10 +6,9 @@ import argparse
 import os
 
 import numpy as np
+from common import DATA_DIR, token_cache_path
 from datasets import load_dataset
 from transformers import AutoTokenizer
-
-from common import DATA_DIR, token_cache_path
 
 
 def main():

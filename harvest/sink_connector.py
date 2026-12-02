@@ -38,7 +38,6 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
-
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -70,11 +69,11 @@ SINK_MODES = ("noop", "null", "d2h", "memory", "ring", "shard")
 RING_MODES = ("ring", "shard")
 
 # Populated in the worker process (use VLLM_ENABLE_V1_MULTIPROCESSING=0 to read).
-CAPTURED: dict[str, "torch.Tensor | hq.Quantized"] = {}
+CAPTURED: dict[str, torch.Tensor | hq.Quantized] = {}
 # bytes = what the capture path produced (and D2H moves); bytes_raw = bf16 equivalent
 STATS = {"calls": 0, "tokens": 0, "bytes": 0, "bytes_raw": 0, "cpu_s": 0.0}
 RING: PinnedRing | None = None
-SINK: "ShardSink | NullSink | None" = None
+SINK: ShardSink | NullSink | None = None
 
 
 def sink_stats() -> dict:
@@ -113,8 +112,8 @@ class SinkConnectorMetadata(KVConnectorMetadata):
 
 
 class SinkHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
-    def __init__(self, vllm_config: "VllmConfig", role: KVConnectorRole,
-                 kv_cache_config: "KVCacheConfig"):
+    def __init__(self, vllm_config: VllmConfig, role: KVConnectorRole,
+                 kv_cache_config: KVCacheConfig):
         super().__init__(vllm_config=vllm_config, role=role, kv_cache_config=kv_cache_config)
         self._cache_kv_group_id = ExampleHiddenStatesConnector._find_cache_kv_group_id(kv_cache_config)
         self._block_size = ExampleHiddenStatesConnector._get_cache_block_size(
@@ -146,7 +145,7 @@ class SinkHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         self._copy_stream: torch.cuda.Stream | None = None
         self._pinned: dict[str, torch.Tensor] = {}
         self._ring: PinnedRing | None = None
-        self._sink: "ShardSink | NullSink | None" = None
+        self._sink: ShardSink | NullSink | None = None
         self._layout: RowLayout | None = None
         self._inflight: dict[str, tuple[torch.cuda.Event, tuple[torch.Tensor, ...]]] = {}
         self._accumulated_finished_req_ids: set[str] = set()
@@ -325,10 +324,10 @@ class SinkHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         return done_sending or None, None
 
     # --------------------------------------------------------- scheduler
-    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int):
+    def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int):
         return 0, False
 
-    def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks",
+    def update_state_after_alloc(self, request: Request, blocks: KVCacheBlocks,
                                  num_external_tokens: int):
         assert num_external_tokens == 0, "store-only connector"
 
@@ -337,7 +336,7 @@ class SinkHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         self._pending_saves.clear()
         return meta
 
-    def request_finished(self, request: "Request", block_ids: list[int]):
+    def request_finished(self, request: Request, block_ids: list[int]):
         if self.mode == "noop":
             return False, None
         kv_params = request.kv_transfer_params or {}
@@ -355,11 +354,11 @@ class SinkHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         )
         return True, {"capture_id": request.request_id}
 
-    def request_finished_all_groups(self, request: "Request", block_ids: tuple[list[int], ...]):
+    def request_finished_all_groups(self, request: Request, block_ids: tuple[list[int], ...]):
         if not 0 <= self._cache_kv_group_id < len(block_ids):
             return False, None
         return self.request_finished(request, block_ids[self._cache_kv_group_id])
 
     @classmethod
-    def get_required_kvcache_layout(cls, vllm_config: "VllmConfig") -> str | None:
+    def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
         return "LBNHC"

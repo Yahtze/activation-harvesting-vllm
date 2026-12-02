@@ -34,10 +34,10 @@ def main():
 
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"  # worker connector shares our process
     import torch
+    from common import layer_ids
     from transformers import AutoConfig
     from vllm import SamplingParams
 
-    from common import layer_ids
     from harvest import sink_connector
     from harvest.engine import make_llm
 
@@ -59,7 +59,9 @@ def main():
 
         result = {"layers": layers, "prompts": prompts, "hidden": []}
         if args.mode == "stock":
-            from vllm.distributed.kv_transfer.kv_connector.v1.example_hidden_states_connector import load_hidden_states
+            from vllm.distributed.kv_transfer.kv_connector.v1.example_hidden_states_connector import (
+                load_hidden_states,
+            )
             for o in outs:
                 result["hidden"].append(load_hidden_states(o.kv_transfer_params["hidden_states_path"])["hidden_states"])
         elif args.mode == "memory":

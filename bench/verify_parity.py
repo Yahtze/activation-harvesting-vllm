@@ -8,9 +8,8 @@ import tempfile
 
 import numpy as np
 import torch
-from transformers import AutoConfig, AutoModel
-
 from common import layer_ids, load_tokens
+from transformers import AutoConfig, AutoModel
 
 
 def main():

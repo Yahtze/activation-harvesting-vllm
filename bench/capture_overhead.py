@@ -33,10 +33,10 @@ CONFIGS = ["plain", "noop", "null", "d2h", *QUANT_CFG]
 def worker(args):
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     import torch
+    from common import layer_ids, load_tokens
     from transformers import AutoConfig
     from vllm import SamplingParams
 
-    from common import layer_ids, load_tokens
     from harvest import sink_connector
     from harvest.engine import make_llm
 

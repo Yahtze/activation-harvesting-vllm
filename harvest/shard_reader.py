@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-from harvest.shard_format import RowLayout, read_manifest
+from harvest.shard_format import read_manifest
 
 
 def drop_page_cache(paths) -> None:
@@ -41,7 +41,7 @@ def _read_file(path: Path, rows: int, row_bytes: int) -> np.ndarray:
         while off < len(mv):
             n = os.preadv(fd, [mv[off:]], off)
             if n == 0:
-                raise IOError(f"{path}: short file ({off} of {len(mv)} bytes)")
+                raise OSError(f"{path}: short file ({off} of {len(mv)} bytes)")
             off += n
     finally:
         os.close(fd)

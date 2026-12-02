@@ -11,8 +11,6 @@ import os
 import time
 from pathlib import Path
 
-import numpy as np
-
 
 def wait_for_files(paths, min_bytes, timeout=300.0):
     deadline = time.perf_counter() + timeout
@@ -52,13 +50,23 @@ def main():
         os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
 
     import torch
+    from common import (
+        Monitor,
+        clear_dir,
+        env_info,
+        fsync_path,
+        layer_ids,
+        load_tokens,
+        nvtx_pop,
+        nvtx_push,
+        profiler_start,
+        profiler_stop,
+        save_result,
+        slug,
+    )
     from transformers import AutoConfig
     from vllm import LLM, SamplingParams
     from vllm.config.kv_transfer import KVTransferConfig
-
-    from common import (Monitor, clear_dir, env_info, fsync_path, layer_ids, load_tokens,
-                        nvtx_pop, nvtx_push, profiler_start, profiler_stop,
-                        save_result, slug)
 
     tokens = load_tokens(args.model, args.seq_len, args.n_tokens)
     if args.max_tokens:

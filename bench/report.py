@@ -1,8 +1,6 @@
 """Build the baseline table from results/*.json."""
-import json
-from pathlib import Path
-
 import argparse
+import json
 
 from common import RESULTS_DIR
 

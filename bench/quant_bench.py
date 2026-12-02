@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "bench"))
 
 from common import results_dir  # noqa: E402
+
 from harvest import quant as hq  # noqa: E402
 
 

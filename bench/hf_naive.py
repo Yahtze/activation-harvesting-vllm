@@ -9,12 +9,24 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from common import (
+    Monitor,
+    clear_dir,
+    device_sync,
+    env_info,
+    fsync_path,
+    layer_ids,
+    load_tokens,
+    nvtx_pop,
+    nvtx_push,
+    pick_device,
+    profiler_start,
+    profiler_stop,
+    save_result,
+    slug,
+)
 from safetensors.torch import save_file
 from transformers import AutoConfig, AutoModel
-
-from common import (Monitor, clear_dir, device_sync, env_info, fsync_path, layer_ids, load_tokens,
-                    nvtx_pop, pick_device, nvtx_push, profiler_start, profiler_stop,
-                    save_result, slug)
 
 
 def main():

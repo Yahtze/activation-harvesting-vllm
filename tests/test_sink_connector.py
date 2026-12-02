@@ -101,7 +101,6 @@ def test_shard_sink_bf16_rows_are_the_stock_rows_shuffled(stock, tmp_path):
 
 def test_shard_sink_fp8_rows_match_stock_tokens(stock, tmp_path):
     """Quantized records (codes + group scales) decode back to the stock tokens, each used once."""
-    import numpy as np
     from harvest.shard_format import RowLayout
     r = run_worker("shard", tmp_path / "r.pt", "--quant", "fp8", "--quant-group", "128")
     lay = RowLayout(**r["layout"])

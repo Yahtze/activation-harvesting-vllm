@@ -43,11 +43,21 @@ def main():
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
 
     import torch
+    from common import (
+        Monitor,
+        env_info,
+        layer_ids,
+        load_tokens,
+        nvtx_pop,
+        nvtx_push,
+        profiler_start,
+        profiler_stop,
+        save_result,
+        slug,
+    )
     from transformers import AutoConfig
     from vllm import SamplingParams
 
-    from common import (Monitor, env_info, layer_ids, load_tokens, nvtx_pop, nvtx_push,
-                        profiler_start, profiler_stop, save_result, slug)
     from harvest import sink_connector
     from harvest.engine import make_llm
 
