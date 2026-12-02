@@ -12,6 +12,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -101,7 +102,7 @@ def main():
     copy_gbps = 2 * nbytes_in / t / 1e9
     print(f"device copy reference: {copy_gbps:.0f} GB/s ({copy_gbps / peak * 100:.0f}% of peak)")
 
-    rows = []
+    rows: list[dict[str, Any]] = []
     for fmt in hq.FORMATS:
         for group in [int(g) for g in args.groups.split(",")]:
             g = group or H
@@ -110,22 +111,21 @@ def main():
             ng = H // g
             moved = nbytes_in + T * L * H + 4 * T * L * ng
             row = dict(fmt=fmt, group=g, bytes=moved)
-            for name, kw in (("gather", dict(slots=slots)), ("packed", {})):
-                s = src if name == "gather" else packed
-                t = timeit(lambda: hq.quantize(s, fmt, group, **kw))
+            for name, s, slot_arg in (("gather", src, slots), ("packed", packed, None)):
+                t = timeit(lambda: hq.quantize(s, fmt, group, slots=slot_arg))
                 row[f"{name}_gbps"] = moved / t / 1e9
                 row[f"{name}_pct_peak"] = moved / t / 1e9 / peak * 100
             if args.sweep:
                 best = (0, None)
-                for r in (1, 2, 4, 8, 16):
+                for nr in (1, 2, 4, 8, 16):
                     for w in (2, 4, 8):
                         t = timeit(
-                            lambda: hq.quantize(src, fmt, group, slots=slots, rows=r, num_warps=w),
+                            lambda: hq.quantize(src, fmt, group, slots=slots, rows=nr, num_warps=w),
                             iters=10,
                             warmup=3,
                         )
                         if moved / t / 1e9 > best[0]:
-                            best = (moved / t / 1e9, (r, w))
+                            best = (moved / t / 1e9, (nr, w))
                 row["sweep_best_gbps"], row["sweep_best_cfg"] = best
             # unfused baseline: torch gather then torch quantize
             t = timeit(

@@ -79,7 +79,7 @@ SINK: ShardSink | NullSink | None = None
 
 def sink_stats() -> dict:
     """STATS plus ring and sink counters (worker process)."""
-    out = dict(STATS)
+    out: dict[str, Any] = dict(STATS)
     if RING is not None:
         out["ring"] = dict(RING.stats)
     if SINK is not None:

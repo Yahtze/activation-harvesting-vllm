@@ -20,15 +20,18 @@ that the kernel is tested against (dequantize is also what readers use).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
 try:
-    import triton
-    import triton.language as tl
+    import triton as _triton
+    import triton.language as _tl
 except ImportError:  # CPU-only dev machine: reference path still works
-    triton = None
-    tl = None
+    _triton = None
+    _tl = None
+triton: Any = _triton
+tl: Any = _tl
 
 FORMATS = ("fp8", "int8")
 FP8_MAX = 448.0

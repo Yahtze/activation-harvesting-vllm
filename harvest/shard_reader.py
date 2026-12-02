@@ -33,7 +33,7 @@ def drop_page_cache(paths) -> None:
 
 def _read_file(path: Path, rows: int, row_bytes: int) -> np.ndarray:
     buf = np.empty((rows, row_bytes), dtype=np.uint8)
-    mv = memoryview(buf).cast("B")
+    mv = buf.data.cast("B")
     fd = os.open(path, os.O_RDONLY)
     try:
         if hasattr(os, "posix_fadvise"):

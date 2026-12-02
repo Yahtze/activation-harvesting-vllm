@@ -110,6 +110,7 @@ def main():
 
     generate(0, min(args.warmup_seqs, n_seq))
     sink_connector.sync_sink()
+    assert sink_connector.SINK is not None
     sink_connector.SINK.discard_files()
     base = {k: v for k, v in sink_connector.sink_stats().items() if not isinstance(v, dict)}
 

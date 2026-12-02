@@ -131,6 +131,9 @@ class NullSink:
 
     checkpoint = drain
 
+    def discard_files(self):
+        pass
+
     def close(self):
         self.drain()
         self._w.stop()

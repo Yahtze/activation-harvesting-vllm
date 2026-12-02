@@ -24,6 +24,7 @@ def main():
     n_seq = args.n_tokens // args.seq_len
     need = n_seq * args.seq_len
     tok = AutoTokenizer.from_pretrained(args.model)
+    assert tok is not None
     sep = tok.eos_token_id if tok.eos_token_id is not None else tok.bos_token_id
 
     ds = load_dataset(args.dataset, name=args.subset, split="train", streaming=True)

@@ -70,6 +70,7 @@ def worker(args):
         llm.generate(prompts[:1], sp, use_tqdm=False)
         sink_connector.sync_sink()
         if mode == "shard":
+            assert sink_connector.SINK is not None
             sink_connector.SINK.discard_files()
     torch.cuda.synchronize()
     rates = []
@@ -82,6 +83,7 @@ def worker(args):
             sink_connector.sync_sink()  # end-to-end: includes scatter/flush drain
         rates.append(n_seq * args.seq_len / (time.perf_counter() - t0))
         if mode == "shard":
+            assert sink_connector.SINK is not None
             sink_connector.SINK.discard_files()  # untimed; bounds disk use
     Path(args.out).write_text(
         json.dumps({"config": args.config, "rates": rates, "stats": sink_connector.sink_stats()})

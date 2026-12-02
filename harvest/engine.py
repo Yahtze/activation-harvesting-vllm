@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 MODES = ("plain", "stock", "noop", "null", "d2h", "memory", "ring", "shard")
@@ -38,7 +39,7 @@ def make_llm(
     from vllm import LLM
     from vllm.config.kv_transfer import KVTransferConfig
 
-    kw = dict(
+    kw: dict[str, Any] = dict(
         model=model,
         dtype="bfloat16",
         max_model_len=max_model_len,

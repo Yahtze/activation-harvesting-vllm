@@ -117,7 +117,7 @@ def test_partial_shards_are_flushed_in_random_order(tmp_path):
     ids = np.concatenate(per)
     assert np.array_equal(np.sort(ids), np.arange(8_000))
     a = max(per, key=len)
-    assert abs(np.corrcoef(np.arange(len(a)), a.astype(np.float64))[0, 1]) < 0.15
+    assert abs(np.corrcoef(np.arange(len(a)), np.asarray(a, dtype=np.float64))[0, 1]) < 0.15
 
 
 def test_quantized_layout_roundtrip(tmp_path):

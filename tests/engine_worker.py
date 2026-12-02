@@ -96,9 +96,12 @@ def main():
                 torch.cuda.synchronize()
                 c = sink_connector.CAPTURED[cid]
                 if args.quant == "none":
+                    assert isinstance(c, torch.Tensor)
                     result["hidden"].append(c.clone())
                 else:  # dequantize to bf16 so tests compare like with like
                     from harvest.quant import dequantize
+
+                    assert not isinstance(c, torch.Tensor)
 
                     result["hidden"].append(dequantize(c.q.cuda(), c.scales.cuda()).cpu())
         elif args.mode == "shard":
