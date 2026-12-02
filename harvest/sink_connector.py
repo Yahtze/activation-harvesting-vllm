@@ -13,6 +13,13 @@ tensor on a side CUDA stream, optionally copied D2H, then dropped.
   null    gather on GPU, discard (pure capture cost)
   d2h     gather + async D2H into a reusable pinned buffer, discard
   memory  gather + D2H, keep per-request tensors in CAPTURED (tests)
+  ring    gather + D2H into a PinnedRing slot (ring_slots x ring_tokens), consumer
+          thread waits on the copy event and drops the data (D2H overlap measurements)
+  shard   ring + background scatter into K shuffled shard buffers, flushed to
+          `shard_dir` (harvest/shard_sink.py); call close_sink() to flush and write the manifest
+ring/shard extras: ring_slots (4), ring_tokens (max(max_num_batched_tokens, max_model_len)),
+shard_dir, num_shards (64), shard_tokens (8192), scatter_threads (2), flush_threads (2),
+shard_seed (0), shard_fsync (true). A full ring blocks capture (back-pressure).
 
 `quant` (extra config, default "none"): "fp8" or "int8" replaces the bf16 gather
 with the fused gather+quantize kernel in harvest/quant.py, so D2H moves ~half
@@ -24,6 +31,7 @@ kv_connector_module_path="harvest.sink_connector".
 """
 from __future__ import annotations
 
+import atexit
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -47,6 +55,9 @@ from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
 
 from harvest import quant as hq
+from harvest.ring import PinnedRing
+from harvest.shard_format import RowLayout
+from harvest.shard_sink import NullSink, ShardSink
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -55,12 +66,37 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-SINK_MODES = ("noop", "null", "d2h", "memory")
+SINK_MODES = ("noop", "null", "d2h", "memory", "ring", "shard")
+RING_MODES = ("ring", "shard")
 
 # Populated in the worker process (use VLLM_ENABLE_V1_MULTIPROCESSING=0 to read).
 CAPTURED: dict[str, "torch.Tensor | hq.Quantized"] = {}
 # bytes = what the capture path produced (and D2H moves); bytes_raw = bf16 equivalent
 STATS = {"calls": 0, "tokens": 0, "bytes": 0, "bytes_raw": 0, "cpu_s": 0.0}
+RING: PinnedRing | None = None
+SINK: "ShardSink | NullSink | None" = None
+
+
+def sink_stats() -> dict:
+    """STATS plus ring and sink counters (worker process)."""
+    out = dict(STATS)
+    if RING is not None:
+        out["ring"] = dict(RING.stats)
+    if SINK is not None:
+        out["sink"] = dict(SINK.stats)
+    return out
+
+
+def sync_sink() -> None:
+    """Scatter everything submitted, flush partial shards, write the manifest (sink stays open)."""
+    if SINK is not None:
+        SINK.checkpoint()
+
+
+def close_sink() -> None:
+    global SINK
+    if SINK is not None:
+        SINK.close()
 
 
 @dataclass(slots=True)
@@ -90,6 +126,15 @@ class SinkHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         self.quant_group: int = int(self._kv_transfer_config.get_from_extra_config("quant_group", 0))
         if self.quant not in ("none", *hq.FORMATS):
             raise ValueError(f"quant must be none/{'/'.join(hq.FORMATS)}, got {self.quant!r}")
+        ex = self._kv_transfer_config.get_from_extra_config
+        self._ring_slots = int(ex("ring_slots", 4))
+        self._ring_tokens = int(ex("ring_tokens", max(vllm_config.scheduler_config.max_num_batched_tokens,
+                                                      vllm_config.model_config.max_model_len)))
+        self._shard_cfg = dict(
+            out_dir=ex("shard_dir", "/tmp/harvest/shards"), num_shards=int(ex("num_shards", 64)),
+            shard_rows=int(ex("shard_tokens", 8192)), scatter_threads=int(ex("scatter_threads", 2)),
+            flush_threads=int(ex("flush_threads", 2)), seed=int(ex("shard_seed", 0)),
+            fsync=bool(ex("shard_fsync", True)))
         assert vllm_config.speculative_config is not None, (
             "SinkHiddenStatesConnector requires the 'extract_hidden_states' speculative method")
 
@@ -100,6 +145,9 @@ class SinkHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         self._is_tp_rank_zero = True
         self._copy_stream: torch.cuda.Stream | None = None
         self._pinned: dict[str, torch.Tensor] = {}
+        self._ring: PinnedRing | None = None
+        self._sink: "ShardSink | NullSink | None" = None
+        self._layout: RowLayout | None = None
         self._inflight: dict[str, tuple[torch.cuda.Event, tuple[torch.Tensor, ...]]] = {}
         self._accumulated_finished_req_ids: set[str] = set()
 
@@ -132,14 +180,55 @@ class SinkHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         if self._block_size != self._kv_cache.shape[2]:
             raise ValueError(
                 f"Block-size mismatch: derived {self._block_size}, buffer {self._kv_cache.shape[2]}")
+        if self.mode in RING_MODES and self._is_tp_rank_zero:
+            self._setup_ring()
+
+    def _setup_ring(self) -> None:
+        global RING, SINK
+        _, L, _, H = self._kv_cache.shape
+        self._layout = RowLayout(L, H, "bf16" if self.quant == "none" else self.quant, self.quant_group)
+        lay = self._layout
+        if self._ring_tokens < self._vllm_config.model_config.max_model_len:
+            raise ValueError("ring_tokens must be >= max_model_len (one request must fit a slot)")
+        self._s_off = (self._ring_tokens * lay.q_bytes + 63) // 64 * 64  # scales plane, 64 B aligned
+        self._ring = PinnedRing(self._ring_slots, self._s_off + self._ring_tokens * lay.s_bytes)
+        if self.mode == "shard":
+            self._sink = ShardSink(layout=lay, **self._shard_cfg)
+        else:
+            self._sink = NullSink(lay)
+        RING, SINK = self._ring, self._sink
+        atexit.register(close_sink)
+
+    def shutdown(self) -> None:
+        close_sink()
 
     def _stream(self) -> torch.cuda.Stream:
         if self._copy_stream is None:
             self._copy_stream = torch.cuda.Stream()
         return self._copy_stream
 
+    def _chunks(self, pendings: list[PendingSave]):
+        """Split a step's requests into groups that each fit one ring slot."""
+        chunk, n = [], 0
+        for p in pendings:
+            if chunk and n + p.num_tokens > self._ring_tokens:
+                yield chunk
+                chunk, n = [], 0
+            chunk.append(p)
+            n += p.num_tokens
+        if chunk:
+            yield chunk
+
     def _capture(self, pendings: list[PendingSave]) -> None:
-        """One packed gather for every request finished this step."""
+        with torch.cuda.nvtx.range("sink_capture"):
+            if self._ring is None:
+                self._capture_chunk(pendings)
+            else:
+                for chunk in self._chunks(pendings):
+                    self._capture_chunk(chunk)
+
+    def _capture_chunk(self, pendings: list[PendingSave]) -> None:
+        """One packed gather for every request in `pendings` (finished this step)."""
         t0 = time.perf_counter()
         assert self._kv_cache is not None
         bs = self._block_size
@@ -150,6 +239,11 @@ class SinkHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
             slots.append(s[: p.num_tokens])
         slot_np = np.concatenate(slots)
         total = slot_np.shape[0]
+
+        ring_slot = None
+        if self._ring is not None:
+            with torch.cuda.nvtx.range("ring_acquire"):
+                ring_slot = self._ring.acquire()  # blocks if every slot is in flight
 
         stream = self._stream()
         ready = torch.cuda.Event()
@@ -164,7 +258,17 @@ class SinkHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
                 qt = None
                 tensors = {"x": self._kv_cache[slot_gpu // bs, :, slot_gpu % bs]}  # [total, layers, hidden]
             hosts: dict[str, torch.Tensor] = {}
-            if self.mode in ("d2h", "memory"):
+            if ring_slot is not None:
+                lay = self._layout
+                qkey = "x" if qt is None else "q"
+                planes = {qkey: self._ring.view(ring_slot, 0, total * lay.q_bytes)}
+                if qt is not None:
+                    planes["scales"] = self._ring.view(ring_slot, self._s_off, total * lay.s_bytes)
+                for name, t in tensors.items():
+                    h = planes[name].view(t.dtype).view(t.shape)
+                    h.copy_(t, non_blocking=True)  # DMA into the pinned slot
+                    hosts[name] = h
+            elif self.mode in ("d2h", "memory"):
                 for name, t in tensors.items():
                     if self.mode == "memory":
                         h = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
@@ -177,6 +281,12 @@ class SinkHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
                     hosts[name] = h
             done = torch.cuda.Event()
             done.record(stream)
+
+        if ring_slot is not None:
+            lay, slot = self._layout, ring_slot
+            q_np = planes[qkey].numpy().reshape(total, lay.q_bytes)
+            s_np = planes["scales"].numpy().reshape(total, lay.s_bytes) if qt is not None else None
+            self._sink.submit(done.synchronize, q_np, s_np, lambda: self._ring.release(slot))
 
         # keep the gathered tensors alive until their event completes
         keep = tuple(tensors.values())

@@ -65,7 +65,7 @@ def test_matches_hf_reference_within_tolerance(memory):
             assert rel < 0.05, f"layer {k}: rel L2 {rel}"
 
 
-@pytest.mark.parametrize("mode", ["noop", "null", "d2h"])
+@pytest.mark.parametrize("mode", ["noop", "null", "d2h", "ring"])
 def test_other_sink_modes_run(mode, tmp_path):
     r = run_worker(mode, tmp_path / "r.pt")
     if mode != "noop":
@@ -82,3 +82,35 @@ def test_quantized_capture_matches_bf16(quant, group, stock, tmp_path):
         for j in range(b.shape[1]):
             cos = torch.nn.functional.cosine_similarity(a[:, j].float(), b[:, j].float(), dim=-1)
             assert cos.mean() > 0.999 and cos.min() > 0.99, f"seq {i} layer {j}: cos mean {cos.mean()} min {cos.min()}"
+
+
+def test_shard_sink_bf16_rows_are_the_stock_rows_shuffled(stock, tmp_path):
+    """Same multiset of token records as the stock capture, bitwise, in a different order."""
+    import numpy as np
+    r = run_worker("shard", tmp_path / "r.pt")
+    rows = r["rows"].numpy()
+    ref = np.concatenate([h.reshape(h.shape[0], -1).contiguous().view(torch.uint8).numpy()
+                          for h in stock["hidden"]])
+    assert rows.shape == ref.shape, (rows.shape, ref.shape)
+    void = np.dtype((np.void, rows.shape[1]))
+    assert np.array_equal(np.sort(rows.view(void).ravel()), np.sort(ref.view(void).ravel()))
+    order = rows.view(void).ravel()
+    assert not np.array_equal(order, ref.view(void).ravel())  # actually shuffled
+    assert r["stats"]["sink"]["rows"] == ref.shape[0] and r["stats"]["ring"]["acquires"] >= 1
+
+
+def test_shard_sink_fp8_rows_match_stock_tokens(stock, tmp_path):
+    """Quantized records (codes + group scales) decode back to the stock tokens, each used once."""
+    import numpy as np
+    from harvest.shard_format import RowLayout
+    r = run_worker("shard", tmp_path / "r.pt", "--quant", "fp8", "--quant-group", "128")
+    lay = RowLayout(**r["layout"])
+    q, s = lay.decode(r["rows"].numpy())
+    from harvest.quant import dequantize
+    got = dequantize(q, s).float().reshape(q.shape[0], -1)
+    ref = torch.cat([h.reshape(h.shape[0], -1) for h in stock["hidden"]]).float()
+    assert got.shape == ref.shape
+    sim = torch.nn.functional.normalize(got, dim=1) @ torch.nn.functional.normalize(ref, dim=1).T
+    best = sim.argmax(dim=1)
+    assert sim.max(dim=1).values.min() > 0.999
+    assert len(set(best.tolist())) == ref.shape[0]
