@@ -1,4 +1,5 @@
 """CPU-only tests for the ring, sharded sink and reader (no CUDA, no vLLM)."""
+
 import threading
 import time
 
@@ -48,8 +49,16 @@ def all_ids(out):
 
 def test_every_row_written_exactly_once(tmp_path):
     n = 20_011
-    sink = ShardSink(tmp_path, LAYOUT, num_shards=8, shard_rows=500, scatter_threads=3, flush_threads=2,
-                     fsync=False, prefault=False)
+    sink = ShardSink(
+        tmp_path,
+        LAYOUT,
+        num_shards=8,
+        shard_rows=500,
+        scatter_threads=3,
+        flush_threads=2,
+        fsync=False,
+        prefault=False,
+    )
     feed(sink, n, 997)
     sink.close()
     ids = np.concatenate(all_ids(tmp_path))
@@ -60,8 +69,17 @@ def test_every_row_written_exactly_once(tmp_path):
 
 def test_rows_inside_shards_are_shuffled(tmp_path):
     n = 60_000
-    sink = ShardSink(tmp_path, LAYOUT, num_shards=8, shard_rows=2000, scatter_threads=1, flush_threads=1,
-                     fsync=False, prefault=False, seed=1)
+    sink = ShardSink(
+        tmp_path,
+        LAYOUT,
+        num_shards=8,
+        shard_rows=2000,
+        scatter_threads=1,
+        flush_threads=1,
+        fsync=False,
+        prefault=False,
+        seed=1,
+    )
     feed(sink, n, 1000)  # sequential ids in, so any leftover order would show
     sink.close()
     full = [a for a in all_ids(tmp_path) if len(a) == 2000]
@@ -84,8 +102,15 @@ def test_staggered_first_fills(tmp_path):
 
 
 def test_partial_shards_are_flushed_in_random_order(tmp_path):
-    sink = ShardSink(tmp_path, LAYOUT, num_shards=4, shard_rows=100_000, fsync=False, prefault=False,
-                     stagger=False)
+    sink = ShardSink(
+        tmp_path,
+        LAYOUT,
+        num_shards=4,
+        shard_rows=100_000,
+        fsync=False,
+        prefault=False,
+        stagger=False,
+    )
     feed(sink, 8_000, 1000)  # nothing fills; close must flush all four partial shards
     sink.close()
     per = all_ids(tmp_path)
@@ -114,8 +139,9 @@ def test_quantized_layout_roundtrip(tmp_path):
 
 
 def test_reader_batches_and_mix(tmp_path):
-    sink = ShardSink(tmp_path, LAYOUT, num_shards=4, shard_rows=1000, fsync=False, prefault=False,
-                     stagger=False)
+    sink = ShardSink(
+        tmp_path, LAYOUT, num_shards=4, shard_rows=1000, fsync=False, prefault=False, stagger=False
+    )
     feed(sink, 8_000, 1000)
     sink.close()
     r = ShardReader(tmp_path, batch_rows=250, read_threads=2, readahead=2, drop_last=False)
@@ -131,8 +157,15 @@ def test_reader_batches_and_mix(tmp_path):
 
 
 def test_failed_batch_releases_slot_and_raises(tmp_path):
-    sink = ShardSink(tmp_path, LAYOUT, num_shards=2, shard_rows=100, fsync=False, prefault=False,
-                     scatter_threads=1)
+    sink = ShardSink(
+        tmp_path,
+        LAYOUT,
+        num_shards=2,
+        shard_rows=100,
+        fsync=False,
+        prefault=False,
+        scatter_threads=1,
+    )
     done, gate = [], threading.Event()
 
     def boom():
@@ -140,7 +173,9 @@ def test_failed_batch_releases_slot_and_raises(tmp_path):
         raise RuntimeError("copy failed")
 
     sink.submit(boom, id_rows(0, 10), None, lambda: done.append(1))
-    sink.submit(lambda: None, id_rows(0, 10), None, lambda: done.append(2))  # queued behind the failure
+    sink.submit(
+        lambda: None, id_rows(0, 10), None, lambda: done.append(2)
+    )  # queued behind the failure
     gate.set()
     with pytest.raises(RuntimeError):
         sink.drain()

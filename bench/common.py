@@ -1,4 +1,5 @@
 """Shared helpers: corpus loading, layer selection, hardware monitor, result I/O."""
+
 from __future__ import annotations
 
 import csv
@@ -50,6 +51,7 @@ def load_tokens(model: str, seq_len: int, n_tokens: int) -> np.ndarray:
 
 # ---------------------------------------------------------------- monitor
 
+
 class Monitor:
     """Samples NVML (VRAM, PCIe, GPU util) and system disk writes in a thread.
 
@@ -81,8 +83,15 @@ class Monitor:
     def gpu_info(self) -> dict:
         nv, h = self.nv, getattr(self, "h", None)
         if nv is None:
-            return {"gpu_name": "no-nvml", "gpu_mem_total_gib": 0.0, "driver": "n/a",
-                    "pcie_gen_cur": 0, "pcie_gen_max": 0, "pcie_width_cur": 0, "pcie_width_max": 0}
+            return {
+                "gpu_name": "no-nvml",
+                "gpu_mem_total_gib": 0.0,
+                "driver": "n/a",
+                "pcie_gen_cur": 0,
+                "pcie_gen_max": 0,
+                "pcie_width_cur": 0,
+                "pcie_width_max": 0,
+            }
         name = nv.nvmlDeviceGetName(h)
         info = {
             "gpu_name": name.decode() if isinstance(name, bytes) else name,
@@ -117,14 +126,16 @@ class Monitor:
                     mem = nv.nvmlDeviceGetMemoryInfo(h).used
                 except nv.NVMLError:
                     continue
-            self.rows.append({
-                "t": now - t0,
-                "vram_used_gib": mem / 2**30,
-                "pcie_tx_gbps": tx / 1e9,
-                "pcie_rx_gbps": rx / 1e9,
-                "gpu_util_pct": util,
-                "disk_write_mbps": (io.write_bytes - last_io.write_bytes) / dt / 1e6,
-            })
+            self.rows.append(
+                {
+                    "t": now - t0,
+                    "vram_used_gib": mem / 2**30,
+                    "pcie_tx_gbps": tx / 1e9,
+                    "pcie_rx_gbps": rx / 1e9,
+                    "gpu_util_pct": util,
+                    "disk_write_mbps": (io.write_bytes - last_io.write_bytes) / dt / 1e6,
+                }
+            )
             last_io, last_t = io, now
 
     def start(self):
@@ -164,20 +175,24 @@ class Monitor:
 
 # ---------------------------------------------------------------- profiling
 
+
 def nvtx_push(name: str):
     import torch
+
     if torch.cuda.is_available():
         torch.cuda.nvtx.range_push(name)
 
 
 def nvtx_pop():
     import torch
+
     if torch.cuda.is_available():
         torch.cuda.nvtx.range_pop()
 
 
 def pick_device() -> str:
     import torch
+
     if torch.cuda.is_available():
         return "cuda"
     if torch.backends.mps.is_available():
@@ -187,6 +202,7 @@ def pick_device() -> str:
 
 def device_sync(device: str):
     import torch
+
     if device == "cuda":
         torch.cuda.synchronize()
     elif device == "mps":
@@ -196,20 +212,24 @@ def device_sync(device: str):
 def profiler_start(enabled: bool):
     if enabled:
         import torch
+
         torch.cuda.cudart().cudaProfilerStart()
 
 
 def profiler_stop(enabled: bool):
     if enabled:
         import torch
+
         torch.cuda.cudart().cudaProfilerStop()
 
 
 # ---------------------------------------------------------------- results
 
+
 def env_info() -> dict:
     import torch
     import transformers
+
     info = {
         "python": platform.python_version(),
         "torch": torch.__version__,
@@ -219,6 +239,7 @@ def env_info() -> dict:
     }
     try:
         import vllm
+
         info["vllm"] = vllm.__version__
     except Exception:
         pass

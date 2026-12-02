@@ -29,6 +29,7 @@ row). With quant on, CAPTURED holds `Quantized` slices (q + fp32 scales).
 Load with kv_connector="SinkHiddenStatesConnector",
 kv_connector_module_path="harvest.sink_connector".
 """
+
 from __future__ import annotations
 
 import atexit
@@ -112,30 +113,48 @@ class SinkConnectorMetadata(KVConnectorMetadata):
 
 
 class SinkHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
-    def __init__(self, vllm_config: VllmConfig, role: KVConnectorRole,
-                 kv_cache_config: KVCacheConfig):
+    def __init__(
+        self, vllm_config: VllmConfig, role: KVConnectorRole, kv_cache_config: KVCacheConfig
+    ):
         super().__init__(vllm_config=vllm_config, role=role, kv_cache_config=kv_cache_config)
-        self._cache_kv_group_id = ExampleHiddenStatesConnector._find_cache_kv_group_id(kv_cache_config)
+        self._cache_kv_group_id = ExampleHiddenStatesConnector._find_cache_kv_group_id(
+            kv_cache_config
+        )
         self._block_size = ExampleHiddenStatesConnector._get_cache_block_size(
-            vllm_config, kv_cache_config, self._cache_kv_group_id)
+            vllm_config, kv_cache_config, self._cache_kv_group_id
+        )
         self.mode: str = self._kv_transfer_config.get_from_extra_config("sink_mode", "null")
         if self.mode not in SINK_MODES:
             raise ValueError(f"sink_mode must be one of {SINK_MODES}, got {self.mode!r}")
         self.quant: str = self._kv_transfer_config.get_from_extra_config("quant", "none")
-        self.quant_group: int = int(self._kv_transfer_config.get_from_extra_config("quant_group", 0))
+        self.quant_group: int = int(
+            self._kv_transfer_config.get_from_extra_config("quant_group", 0)
+        )
         if self.quant not in ("none", *hq.FORMATS):
             raise ValueError(f"quant must be none/{'/'.join(hq.FORMATS)}, got {self.quant!r}")
         ex = self._kv_transfer_config.get_from_extra_config
         self._ring_slots = int(ex("ring_slots", 4))
-        self._ring_tokens = int(ex("ring_tokens", max(vllm_config.scheduler_config.max_num_batched_tokens,
-                                                      vllm_config.model_config.max_model_len)))
+        self._ring_tokens = int(
+            ex(
+                "ring_tokens",
+                max(
+                    vllm_config.scheduler_config.max_num_batched_tokens,
+                    vllm_config.model_config.max_model_len,
+                ),
+            )
+        )
         self._shard_cfg = dict(
-            out_dir=ex("shard_dir", "/tmp/harvest/shards"), num_shards=int(ex("num_shards", 64)),
-            shard_rows=int(ex("shard_tokens", 8192)), scatter_threads=int(ex("scatter_threads", 2)),
-            flush_threads=int(ex("flush_threads", 2)), seed=int(ex("shard_seed", 0)),
-            fsync=bool(ex("shard_fsync", True)))
+            out_dir=ex("shard_dir", "/tmp/harvest/shards"),
+            num_shards=int(ex("num_shards", 64)),
+            shard_rows=int(ex("shard_tokens", 8192)),
+            scatter_threads=int(ex("scatter_threads", 2)),
+            flush_threads=int(ex("flush_threads", 2)),
+            seed=int(ex("shard_seed", 0)),
+            fsync=bool(ex("shard_fsync", True)),
+        )
         assert vllm_config.speculative_config is not None, (
-            "SinkHiddenStatesConnector requires the 'extract_hidden_states' speculative method")
+            "SinkHiddenStatesConnector requires the 'extract_hidden_states' speculative method"
+        )
 
         # scheduler side
         self._pending_saves: dict[str, PendingSave] = {}
@@ -160,8 +179,13 @@ class SinkHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
     def wait_for_layer_load(self, layer_name: str) -> None:
         pass
 
-    def save_kv_layer(self, layer_name: str, kv_layer: torch.Tensor,
-                      attn_metadata: AttentionMetadata, **kwargs: Any) -> None:
+    def save_kv_layer(
+        self,
+        layer_name: str,
+        kv_layer: torch.Tensor,
+        attn_metadata: AttentionMetadata,
+        **kwargs: Any,
+    ) -> None:
         pass  # CacheOnlyAttentionLayer already wrote the hidden states into the paged pool
 
     def wait_for_save(self) -> None:
@@ -172,24 +196,30 @@ class SinkHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionLayer
 
         layers = get_layers_from_vllm_config(
-            self._vllm_config, CacheOnlyAttentionLayer, list(kv_caches.keys()))
+            self._vllm_config, CacheOnlyAttentionLayer, list(kv_caches.keys())
+        )
         names = list(layers.keys())
         assert len(names) == 1, f"Expected 1 CacheOnlyAttentionLayer, got {len(names)}"
         self._kv_cache = kv_caches[names[0]]  # [num_blocks, layers, block_size, hidden]
         if self._block_size != self._kv_cache.shape[2]:
             raise ValueError(
-                f"Block-size mismatch: derived {self._block_size}, buffer {self._kv_cache.shape[2]}")
+                f"Block-size mismatch: derived {self._block_size}, buffer {self._kv_cache.shape[2]}"
+            )
         if self.mode in RING_MODES and self._is_tp_rank_zero:
             self._setup_ring()
 
     def _setup_ring(self) -> None:
         global RING, SINK
         _, L, _, H = self._kv_cache.shape
-        self._layout = RowLayout(L, H, "bf16" if self.quant == "none" else self.quant, self.quant_group)
+        self._layout = RowLayout(
+            L, H, "bf16" if self.quant == "none" else self.quant, self.quant_group
+        )
         lay = self._layout
         if self._ring_tokens < self._vllm_config.model_config.max_model_len:
             raise ValueError("ring_tokens must be >= max_model_len (one request must fit a slot)")
-        self._s_off = (self._ring_tokens * lay.q_bytes + 63) // 64 * 64  # scales plane, 64 B aligned
+        self._s_off = (
+            (self._ring_tokens * lay.q_bytes + 63) // 64 * 64
+        )  # scales plane, 64 B aligned
         self._ring = PinnedRing(self._ring_slots, self._s_off + self._ring_tokens * lay.s_bytes)
         if self.mode == "shard":
             self._sink = ShardSink(layout=lay, **self._shard_cfg)
@@ -249,13 +279,17 @@ class SinkHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         ready.record()
         stream.wait_event(ready)  # copy stream sees the forward's cache writes
         with torch.cuda.stream(stream):
-            slot_gpu = torch.from_numpy(slot_np).pin_memory().to(self._kv_cache.device, non_blocking=True)
+            slot_gpu = (
+                torch.from_numpy(slot_np).pin_memory().to(self._kv_cache.device, non_blocking=True)
+            )
             if self.quant != "none":
                 qt = hq.quantize(self._kv_cache, self.quant, self.quant_group, slots=slot_gpu)
                 tensors = {"q": qt.q, "scales": qt.scales}
             else:
                 qt = None
-                tensors = {"x": self._kv_cache[slot_gpu // bs, :, slot_gpu % bs]}  # [total, layers, hidden]
+                tensors = {
+                    "x": self._kv_cache[slot_gpu // bs, :, slot_gpu % bs]
+                }  # [total, layers, hidden]
             hosts: dict[str, torch.Tensor] = {}
             if ring_slot is not None:
                 lay = self._layout
@@ -274,7 +308,9 @@ class SinkHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
                     else:
                         buf = self._pinned.get(name)
                         if buf is None or buf.numel() < t.numel():
-                            buf = self._pinned[name] = torch.empty(t.numel(), dtype=t.dtype, pin_memory=True)
+                            buf = self._pinned[name] = torch.empty(
+                                t.numel(), dtype=t.dtype, pin_memory=True
+                            )
                         h = buf[: t.numel()].view(t.shape)
                     h.copy_(t, non_blocking=True)
                     hosts[name] = h
@@ -295,7 +331,9 @@ class SinkHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
             if self.mode == "memory" and hosts:
                 sl = slice(off, off + p.num_tokens)
                 if qt is not None:
-                    CAPTURED[p.req_id] = hq.Quantized(hosts["q"][sl], hosts["scales"][sl], qt.fmt, qt.group)
+                    CAPTURED[p.req_id] = hq.Quantized(
+                        hosts["q"][sl], hosts["scales"][sl], qt.fmt, qt.group
+                    )
                 else:
                     CAPTURED[p.req_id] = hosts["x"][sl]
             off += p.num_tokens
@@ -327,8 +365,9 @@ class SinkHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
     def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int):
         return 0, False
 
-    def update_state_after_alloc(self, request: Request, blocks: KVCacheBlocks,
-                                 num_external_tokens: int):
+    def update_state_after_alloc(
+        self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
+    ):
         assert num_external_tokens == 0, "store-only connector"
 
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> KVConnectorMetadata:

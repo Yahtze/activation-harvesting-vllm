@@ -2,6 +2,7 @@
 
 Both benchmark paths read the same cache, so tokenization is excluded from timing.
 """
+
 import argparse
 import os
 

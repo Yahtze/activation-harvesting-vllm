@@ -7,6 +7,7 @@ are far larger than L2 so nothing is served from cache. Peak comes from NVML
 Also reports a device copy (same bytes read + written) as the achievable reference
 and an unfused torch gather + quantize baseline.
 """
+
 import argparse
 import json
 import sys
@@ -25,6 +26,7 @@ from harvest import quant as hq  # noqa: E402
 
 def peak_gbps() -> float:
     import pynvml
+
     pynvml.nvmlInit()
     h = pynvml.nvmlDeviceGetHandleByIndex(torch.cuda.current_device())
     mclk = pynvml.nvmlDeviceGetMaxClockInfo(h, pynvml.NVML_CLOCK_MEM)  # MHz
@@ -62,7 +64,12 @@ def quality(src, slots, fmt, group):
     # kernel must match the torch reference exactly in codes (up to fp8 rounding ties)
     r = hq.quantize_reference(ref, fmt, group)
     code_match = (qt.q.view(torch.uint8) == r.q.view(torch.uint8)).float().mean().item()
-    return dict(cos_mean=cos.mean().item(), cos_min=cos.min().item(), rel_l2=rel.item(), code_match=code_match)
+    return dict(
+        cos_mean=cos.mean().item(),
+        cos_min=cos.min().item(),
+        rel_l2=rel.item(),
+        code_match=code_match,
+    )
 
 
 def main():
@@ -83,14 +90,16 @@ def main():
     blocks = T // bs
     src = make_data(blocks, L, bs, H, outliers=True)
     gen = torch.Generator(device="cuda").manual_seed(0)
-    slots = torch.randperm(blocks * bs, device="cuda", generator=gen)[:T]  # scattered like real block ids
+    slots = torch.randperm(blocks * bs, device="cuda", generator=gen)[
+        :T
+    ]  # scattered like real block ids
     packed = src[slots // bs, :, slots % bs].contiguous()
 
     nbytes_in = T * L * H * 2
     cp = torch.empty_like(packed)
     t = timeit(lambda: cp.copy_(packed))
     copy_gbps = 2 * nbytes_in / t / 1e9
-    print(f"device copy reference: {copy_gbps:.0f} GB/s ({copy_gbps/peak*100:.0f}% of peak)")
+    print(f"device copy reference: {copy_gbps:.0f} GB/s ({copy_gbps / peak * 100:.0f}% of peak)")
 
     rows = []
     for fmt in hq.FORMATS:
@@ -110,27 +119,48 @@ def main():
                 best = (0, None)
                 for r in (1, 2, 4, 8, 16):
                     for w in (2, 4, 8):
-                        t = timeit(lambda: hq.quantize(src, fmt, group, slots=slots, rows=r, num_warps=w), iters=10, warmup=3)
+                        t = timeit(
+                            lambda: hq.quantize(src, fmt, group, slots=slots, rows=r, num_warps=w),
+                            iters=10,
+                            warmup=3,
+                        )
                         if moved / t / 1e9 > best[0]:
                             best = (moved / t / 1e9, (r, w))
                 row["sweep_best_gbps"], row["sweep_best_cfg"] = best
             # unfused baseline: torch gather then torch quantize
-            t = timeit(lambda: hq.quantize_reference(src[slots // bs, :, slots % bs], fmt, group), iters=5, warmup=2)
+            t = timeit(
+                lambda: hq.quantize_reference(src[slots // bs, :, slots % bs], fmt, group),
+                iters=5,
+                warmup=2,
+            )
             row["unfused_ms"] = t * 1e3
             row["fused_ms"] = moved / row["gather_gbps"] / 1e9 * 1e3
             row["speedup_vs_unfused"] = row["unfused_ms"] / row["fused_ms"]
-            row.update(quality(src[: min(blocks, 8192)], slots[: 8192 * bs] % (min(blocks, 8192) * bs), fmt, group))
+            row.update(
+                quality(
+                    src[: min(blocks, 8192)],
+                    slots[: 8192 * bs] % (min(blocks, 8192) * bs),
+                    fmt,
+                    group,
+                )
+            )
             rows.append(row)
             print(json.dumps(row))
 
     out = results_dir(args.run)
-    (out / "quant_bench.json").write_text(json.dumps(dict(peak_gbps=peak, copy_gbps=copy_gbps, rows=rows), indent=1))
-    md = ["| Format | Group | Gather GB/s | % Peak | Packed GB/s | % Peak | vs Unfused | Cosine Mean | Cosine Min | Rel L2 |",
-          "|---|---|---|---|---|---|---|---|---|---|"]
+    (out / "quant_bench.json").write_text(
+        json.dumps(dict(peak_gbps=peak, copy_gbps=copy_gbps, rows=rows), indent=1)
+    )
+    md = [
+        "| Format | Group | Gather GB/s | % Peak | Packed GB/s | % Peak | vs Unfused | Cosine Mean | Cosine Min | Rel L2 |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+    ]
     for r in rows:
-        md.append(f"| {r['fmt']} | {r['group']} | {r['gather_gbps']:.0f} | {r['gather_pct_peak']:.0f}% | "
-                  f"{r['packed_gbps']:.0f} | {r['packed_pct_peak']:.0f}% | {r['speedup_vs_unfused']:.1f}x | "
-                  f"{r['cos_mean']:.5f} | {r['cos_min']:.5f} | {r['rel_l2']:.4f} |")
+        md.append(
+            f"| {r['fmt']} | {r['group']} | {r['gather_gbps']:.0f} | {r['gather_pct_peak']:.0f}% | "
+            f"{r['packed_gbps']:.0f} | {r['packed_pct_peak']:.0f}% | {r['speedup_vs_unfused']:.1f}x | "
+            f"{r['cos_mean']:.5f} | {r['cos_min']:.5f} | {r['rel_l2']:.4f} |"
+        )
     (out / "quant_bench.md").write_text("\n".join(md) + "\n")
     print("\n".join(md))
     ok = all(r["gather_pct_peak"] >= 70 for r in rows if r["group"] == H)

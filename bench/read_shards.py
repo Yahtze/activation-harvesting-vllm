@@ -8,6 +8,7 @@ GB/s (bytes of batches delivered / wall), warm or cold page cache.
   --synth-gb N  no GPU needed: push N GB of synthetic rows through ShardSink first (reports the
                 sink's own scatter+flush GB/s), then read them back. Row layout from --layers/--hidden/--fmt.
 """
+
 import argparse
 import json
 import shutil
@@ -29,12 +30,23 @@ from harvest.shard_sink import ShardSink  # noqa: E402
 def synth(out: Path, layout: RowLayout, gb: float, args) -> dict:
     shutil.rmtree(out, ignore_errors=True)
     rows_total = int(gb * 1e9 / layout.row_bytes)
-    sink = ShardSink(out, layout, num_shards=args.num_shards, shard_rows=args.shard_tokens,
-                     scatter_threads=args.scatter_threads, flush_threads=args.flush_threads, fsync=args.fsync)
+    sink = ShardSink(
+        out,
+        layout,
+        num_shards=args.num_shards,
+        shard_rows=args.shard_tokens,
+        scatter_threads=args.scatter_threads,
+        flush_threads=args.flush_threads,
+        fsync=args.fsync,
+    )
     rng = np.random.default_rng(0)
     batch = 16384
     qb = rng.integers(0, 255, size=(batch, layout.q_bytes), dtype=np.uint8)
-    sb = rng.integers(0, 255, size=(batch, max(layout.s_bytes, 1)), dtype=np.uint8) if layout.s_bytes else None
+    sb = (
+        rng.integers(0, 255, size=(batch, max(layout.s_bytes, 1)), dtype=np.uint8)
+        if layout.s_bytes
+        else None
+    )
     t0 = time.perf_counter()
     sent = 0
     while sent < rows_total:
@@ -45,8 +57,13 @@ def synth(out: Path, layout: RowLayout, gb: float, args) -> dict:
             sink.drain()  # keep the queue bounded, like the ring would
     sink.close()
     dt = time.perf_counter() - t0
-    return {"rows": sent, "bytes": sent * layout.row_bytes, "wall_s": dt,
-            "sink_gbps": sent * layout.row_bytes / dt / 1e9, **sink.stats}
+    return {
+        "rows": sent,
+        "bytes": sent * layout.row_bytes,
+        "wall_s": dt,
+        "sink_gbps": sent * layout.row_bytes / dt / 1e9,
+        **sink.stats,
+    }
 
 
 def main():
@@ -85,11 +102,19 @@ def main():
     dev = None
     if args.to_gpu:
         import torch
+
         dev = torch.device("cuda")
     epochs = []
     for ep in range(args.epochs):
-        r = ShardReader(out, args.batch_rows, mix=args.mix, seed=ep, read_threads=args.read_threads,
-                        readahead=args.readahead, drop_cache=args.cold and ep == 0)
+        r = ShardReader(
+            out,
+            args.batch_rows,
+            mix=args.mix,
+            seed=ep,
+            read_threads=args.read_threads,
+            readahead=args.readahead,
+            drop_cache=args.cold and ep == 0,
+        )
         n_batches = batch_bytes = 0
         t0 = time.perf_counter()
         for rows in r.batches():
@@ -100,19 +125,30 @@ def main():
                 if dev is not None:
                     q.to(dev, non_blocking=False)
         dt = time.perf_counter() - t0
-        e = {"epoch": ep, "cold": bool(args.cold and ep == 0), "wall_s": dt, "batches": n_batches,
-             "read_gbps": r.bytes_read / dt / 1e9, "batch_gbps": batch_bytes / dt / 1e9,
-             "files": len(r.files), "rows": r.manifest["total_rows"]}
+        e = {
+            "epoch": ep,
+            "cold": bool(args.cold and ep == 0),
+            "wall_s": dt,
+            "batches": n_batches,
+            "read_gbps": r.bytes_read / dt / 1e9,
+            "batch_gbps": batch_bytes / dt / 1e9,
+            "files": len(r.files),
+            "rows": r.manifest["total_rows"],
+        }
         epochs.append(e)
         print(json.dumps(e))
     report.update(epochs=epochs, args=vars(args))
     from common import results_dir
+
     (results_dir(args.run) / "read_shards.json").write_text(json.dumps(report, indent=1))
     best = max(e["batch_gbps"] for e in epochs)
     cold = [e for e in epochs if e["cold"]]
-    print(f"Batch delivery: best {best:.2f} GB/s" + (f", cold {cold[0]['batch_gbps']:.2f} GB/s" if cold else "")
-          + f"  -> {'PASS' if (cold[0]['batch_gbps'] if cold else best) > args.min_gbps else 'FAIL'} (> {args.min_gbps} GB/s"
-          + (" cold)" if cold else ", warm cache; add --cold for the real gate)"))
+    print(
+        f"Batch delivery: best {best:.2f} GB/s"
+        + (f", cold {cold[0]['batch_gbps']:.2f} GB/s" if cold else "")
+        + f"  -> {'PASS' if (cold[0]['batch_gbps'] if cold else best) > args.min_gbps else 'FAIL'} (> {args.min_gbps} GB/s"
+        + (" cold)" if cold else ", warm cache; add --cold for the real gate)")
+    )
     if not args.keep and args.synth_gb:
         shutil.rmtree(out, ignore_errors=True)
 

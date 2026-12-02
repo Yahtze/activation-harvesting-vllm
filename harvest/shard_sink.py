@@ -16,6 +16,7 @@ Threads: `scatter_threads` consume batches (wait for the D2H event, scatter,
 release the ring slot), `flush_threads` write full shards. numpy fancy indexing
 and file writes release the GIL.
 """
+
 from __future__ import annotations
 
 import os
@@ -74,7 +75,9 @@ class _Workers:
         self.err: BaseException | None = None
         self._fn = fn
         self._on_skip = on_skip  # releases resources of items dropped after a failure
-        self.threads = [threading.Thread(target=self._loop, name=f"{name}-{i}", daemon=True) for i in range(n)]
+        self.threads = [
+            threading.Thread(target=self._loop, name=f"{name}-{i}", daemon=True) for i in range(n)
+        ]
         for t in self.threads:
             t.start()
 
@@ -134,10 +137,21 @@ class NullSink:
 
 
 class ShardSink:
-    def __init__(self, out_dir: str | Path, layout: RowLayout, *, num_shards: int = 64,
-                 shard_rows: int = 8192, scatter_threads: int = 2, flush_threads: int = 2,
-                 spare_buffers: int | None = None, seed: int = 0, fsync: bool = True,
-                 prefault: bool = True, stagger: bool = True):
+    def __init__(
+        self,
+        out_dir: str | Path,
+        layout: RowLayout,
+        *,
+        num_shards: int = 64,
+        shard_rows: int = 8192,
+        scatter_threads: int = 2,
+        flush_threads: int = 2,
+        spare_buffers: int | None = None,
+        seed: int = 0,
+        fsync: bool = True,
+        prefault: bool = True,
+        stagger: bool = True,
+    ):
         self.dir = Path(out_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.layout = layout
@@ -156,12 +170,18 @@ class ShardSink:
 
         # Staggered first fill (shard k flushes after C*(k+1)/K rows) spreads flushes over time;
         # otherwise uniform assignment makes all K shards fill almost together.
-        caps = [max(1, self.C * (i + 1) // num_shards) if stagger else self.C for i in range(num_shards)]
-        self.shards = [_Shard(alloc(), np.random.default_rng(kids[i]), caps[i]) for i in range(num_shards)]
+        caps = [
+            max(1, self.C * (i + 1) // num_shards) if stagger else self.C for i in range(num_shards)
+        ]
+        self.shards = [
+            _Shard(alloc(), np.random.default_rng(kids[i]), caps[i]) for i in range(num_shards)
+        ]
         self._spares: queue.Queue = queue.Queue()
         for _ in range(n_spare):
             self._spares.put(alloc())
-        self._worker_rngs = [np.random.default_rng(kids[num_shards + i]) for i in range(scatter_threads)]
+        self._worker_rngs = [
+            np.random.default_rng(kids[num_shards + i]) for i in range(scatter_threads)
+        ]
         self._rng_pool: queue.Queue = queue.Queue()
         for r in self._worker_rngs:
             self._rng_pool.put(r)
@@ -169,18 +189,35 @@ class ShardSink:
         self._files: list[tuple[str, int]] = []
         self._files_lock = threading.Lock()
         self._seq = 0
-        self.stats = {"rows": 0, "batches": 0, "files": 0, "bytes": 0, "scatter_s": 0.0,
-                      "write_s": 0.0, "spare_wait_s": 0.0}
+        self.stats = {
+            "rows": 0,
+            "batches": 0,
+            "files": 0,
+            "bytes": 0,
+            "scatter_s": 0.0,
+            "write_s": 0.0,
+            "spare_wait_s": 0.0,
+        }
         self._stats_lock = threading.Lock()
-        self._scatter = _Workers("shard-scatter", scatter_threads, self._run_batch,
-                                 on_skip=lambda item: item[3]())
-        self._flush = _Workers("shard-flush", flush_threads, self._write_shard,
-                               on_skip=lambda item: item[2] and self._spares.put(item[0]))
+        self._scatter = _Workers(
+            "shard-scatter", scatter_threads, self._run_batch, on_skip=lambda item: item[3]()
+        )
+        self._flush = _Workers(
+            "shard-flush",
+            flush_threads,
+            self._write_shard,
+            on_skip=lambda item: item[2] and self._spares.put(item[0]),
+        )
         self._closed = False
 
     # ------------------------------------------------------------ scatter
-    def submit(self, wait: Callable[[], None], q: np.ndarray, s: np.ndarray | None,
-               done: Callable[[], None]) -> None:
+    def submit(
+        self,
+        wait: Callable[[], None],
+        q: np.ndarray,
+        s: np.ndarray | None,
+        done: Callable[[], None],
+    ) -> None:
         """Queue one batch. q: uint8 [n, q_bytes], s: uint8 [n, s_bytes] or None.
 
         `wait` blocks until the host data is valid (D2H event); `done` is called when
@@ -272,7 +309,9 @@ class ShardSink:
                     off += os.write(fd, mv[off:])
                 if self.fsync:
                     os.fsync(fd)
-                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED) if hasattr(os, "posix_fadvise") else None
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED) if hasattr(
+                        os, "posix_fadvise"
+                    ) else None
             finally:
                 os.close(fd)
 
@@ -297,8 +336,14 @@ class ShardSink:
                     self._flush.q.put((part, part.shape[0], False))
         self._flush.q.join()
         self._flush.check()
-        write_manifest(self.dir, self.layout, sorted(self._files), seed=self.seed,
-                       num_shards=self.K, shard_rows=self.C)
+        write_manifest(
+            self.dir,
+            self.layout,
+            sorted(self._files),
+            seed=self.seed,
+            num_shards=self.K,
+            shard_rows=self.C,
+        )
 
     def discard_files(self) -> None:
         """Delete everything written so far (benchmarks that must bound disk use)."""

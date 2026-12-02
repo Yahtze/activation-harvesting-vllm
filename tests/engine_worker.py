@@ -3,6 +3,7 @@
 Prompts go one per generate() call so batch composition (and therefore kernel
 shapes) is identical across configs, making a bitwise comparison meaningful.
 """
+
 import argparse
 import os
 import sys
@@ -19,13 +20,16 @@ LENGTHS = [7, 16, 17, 33, 130, 255, 400]  # straddle block boundaries, all unpad
 
 def make_prompts(vocab_size: int, seed: int = 0):
     import numpy as np
+
     rng = np.random.default_rng(seed)
     return [rng.integers(1000, min(vocab_size, 30000), size=n).tolist() for n in LENGTHS]
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", required=True, choices=["stock", "null", "d2h", "memory", "noop", "ring", "shard"])
+    ap.add_argument(
+        "--mode", required=True, choices=["stock", "null", "d2h", "memory", "noop", "ring", "shard"]
+    )
     ap.add_argument("--model", default="meta-llama/Llama-3.2-1B")
     ap.add_argument("--quant", default="none", choices=["none", "fp8", "int8"])
     ap.add_argument("--quant-group", type=int, default=0)
@@ -48,13 +52,29 @@ def main():
 
     with tempfile.TemporaryDirectory() as tmp:
         extra = None
-        if args.mode == "shard":  # tiny shards so every shard buffer fills and flushes at least once
-            extra = {"shard_dir": f"{tmp}/shards", "num_shards": 4, "shard_tokens": 128,
-                     "ring_slots": 2, "shard_fsync": False}
-        llm = make_llm(args.model, args.mode, layers, stock_dir=tmp,
-                       quant=args.quant, quant_group=args.quant_group, extra=extra)
+        if (
+            args.mode == "shard"
+        ):  # tiny shards so every shard buffer fills and flushes at least once
+            extra = {
+                "shard_dir": f"{tmp}/shards",
+                "num_shards": 4,
+                "shard_tokens": 128,
+                "ring_slots": 2,
+                "shard_fsync": False,
+            }
+        llm = make_llm(
+            args.model,
+            args.mode,
+            layers,
+            stock_dir=tmp,
+            quant=args.quant,
+            quant_group=args.quant_group,
+            extra=extra,
+        )
         outs = [llm.generate([{"prompt_token_ids": p}], sp, use_tqdm=False)[0] for p in prompts]
-        llm.generate([{"prompt_token_ids": prompts[0]}], sp, use_tqdm=False)  # flush trailing capture
+        llm.generate(
+            [{"prompt_token_ids": prompts[0]}], sp, use_tqdm=False
+        )  # flush trailing capture
         torch.cuda.synchronize()
 
         result = {"layers": layers, "prompts": prompts, "hidden": []}
@@ -62,8 +82,11 @@ def main():
             from vllm.distributed.kv_transfer.kv_connector.v1.example_hidden_states_connector import (
                 load_hidden_states,
             )
+
             for o in outs:
-                result["hidden"].append(load_hidden_states(o.kv_transfer_params["hidden_states_path"])["hidden_states"])
+                result["hidden"].append(
+                    load_hidden_states(o.kv_transfer_params["hidden_states_path"])["hidden_states"]
+                )
         elif args.mode == "memory":
             for o in outs:
                 cid = o.kv_transfer_params["capture_id"]
@@ -76,6 +99,7 @@ def main():
                     result["hidden"].append(c.clone())
                 else:  # dequantize to bf16 so tests compare like with like
                     from harvest.quant import dequantize
+
                     result["hidden"].append(dequantize(c.q.cuda(), c.scales.cuda()).cpu())
         elif args.mode == "shard":
             from dataclasses import asdict
@@ -83,6 +107,7 @@ def main():
             import numpy as np
 
             from harvest.shard_reader import ShardReader
+
             sink_connector.sync_sink()  # scatter everything, flush partial shards, write manifest
             r = ShardReader(f"{tmp}/shards", batch_rows=64, drop_last=False, shuffle_files=False)
             result["rows"] = torch.from_numpy(np.concatenate([b.copy() for b in r.batches()]))

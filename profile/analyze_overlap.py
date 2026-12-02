@@ -9,6 +9,7 @@ separately, since there is nothing left to overlap with.
 Verdict: PASS when D2H is on its own stream, to pinned memory, and >= --min-overlap
 (default 90%) of the non-trailing D2H time overlaps compute.
 """
+
 import argparse
 import bisect
 import sqlite3
@@ -50,7 +51,9 @@ def main():
     kind_sel = "dstKind" if "dstKind" in cols else "0"
     copies = c.execute(
         f"select start, end, streamId, bytes, {kind_sel} from CUPTI_ACTIVITY_KIND_MEMCPY "
-        f"where copyKind=? and bytes >= ? order by start", (DTOH, int(args.min_mb * 1e6))).fetchall()
+        f"where copyKind=? and bytes >= ? order by start",
+        (DTOH, int(args.min_mb * 1e6)),
+    ).fetchall()
     if not copies:
         raise SystemExit(f"No DtoH copies >= {args.min_mb} MB in trace")
     kernels = c.execute("select start, end, streamId from CUPTI_ACTIVITY_KIND_KERNEL").fetchall()
@@ -80,25 +83,37 @@ def main():
     n = len(rows)
     total_bytes = sum(r[3] for r in rows)
     pinned = sum(1 for *_, k in copies if k == PINNED)
-    print(f"Copy streams: {sorted(copy_streams)} | compute streams: {sorted(cstreams)[:6]}"
-          f"{' ...' if len(cstreams) > 6 else ''}")
-    print(f"DtoH copies >= {args.min_mb:g} MB: {len(copies)} ({pinned} to pinned host memory), "
-          f"{n} during compute + {tail_n} trailing (final drain, {tail_ns/1e6:.1f} ms)")
+    print(
+        f"Copy streams: {sorted(copy_streams)} | compute streams: {sorted(cstreams)[:6]}"
+        f"{' ...' if len(cstreams) > 6 else ''}"
+    )
+    print(
+        f"DtoH copies >= {args.min_mb:g} MB: {len(copies)} ({pinned} to pinned host memory), "
+        f"{n} during compute + {tail_n} trailing (final drain, {tail_ns / 1e6:.1f} ms)"
+    )
     if not n:
         raise SystemExit("All copies are after the last compute kernel; nothing to overlap")
     t0 = copies[0][0]
     frac = ov_ns / tot_ns
-    print(f"D2H time during compute: {tot_ns/1e6:.1f} ms for {total_bytes/1e9:.2f} GB "
-          f"({total_bytes/tot_ns:.1f} GB/s per copy)")
-    print(f"Overlapped with compute kernels: {ov_ns/1e6:.1f} ms = {frac:.1%}; "
-          f"{full}/{n} copies >= 95% overlapped")
+    print(
+        f"D2H time during compute: {tot_ns / 1e6:.1f} ms for {total_bytes / 1e9:.2f} GB "
+        f"({total_bytes / tot_ns:.1f} GB/s per copy)"
+    )
+    print(
+        f"Overlapped with compute kernels: {ov_ns / 1e6:.1f} ms = {frac:.1%}; "
+        f"{full}/{n} copies >= 95% overlapped"
+    )
     print(f"\nFirst {min(args.top, n)} Copies")
     for s, d, o, nb in rows[: args.top]:
-        print(f"  t={(s-t0)/1e6:9.2f} ms  {nb/1e6:7.1f} MB  {d/1e6:7.3f} ms  overlap {o/d:6.1%}")
+        print(
+            f"  t={(s - t0) / 1e6:9.2f} ms  {nb / 1e6:7.1f} MB  {d / 1e6:7.3f} ms  overlap {o / d:6.1%}"
+        )
     ok = frac >= args.min_overlap and pinned == len(copies) and not (copy_streams & cstreams)
-    print(f"\nOverlap check: {'PASS' if ok else 'FAIL'} "
-          f"(own stream: {not (copy_streams & cstreams)}, pinned: {pinned == len(copies)}, "
-          f"overlap {frac:.1%} vs >= {args.min_overlap:.0%})")
+    print(
+        f"\nOverlap check: {'PASS' if ok else 'FAIL'} "
+        f"(own stream: {not (copy_streams & cstreams)}, pinned: {pinned == len(copies)}, "
+        f"overlap {frac:.1%} vs >= {args.min_overlap:.0%})"
+    )
 
 
 if __name__ == "__main__":

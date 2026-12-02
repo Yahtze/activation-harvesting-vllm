@@ -8,6 +8,7 @@ A shard file is a raw array of fixed-size token records, no header:
 Rows inside a shard are in random order (see shard_sink.py), so a reader just
 streams files sequentially and slices batches.
 """
+
 from __future__ import annotations
 
 import json
@@ -28,8 +29,8 @@ def _up4(n: int) -> int:
 class RowLayout:
     layers: int
     hidden: int
-    fmt: str = "bf16"      # bf16 | fp8 | int8
-    group: int = 0         # elements per scale; 0 = whole row (hidden)
+    fmt: str = "bf16"  # bf16 | fp8 | int8
+    group: int = 0  # elements per scale; 0 = whole row (hidden)
 
     def __post_init__(self):
         if self.fmt not in FORMATS:
@@ -61,10 +62,13 @@ class RowLayout:
     def decode(self, rows: np.ndarray):
         """rows: uint8 [n, row_bytes] -> (q [n, L, H], scales [n, L, ng] | None) torch tensors (views)."""
         import torch
+
         n = rows.shape[0]
         t = torch.from_numpy(rows)
         q = t[:, : self.q_bytes]
-        q = q.view({"bf16": torch.bfloat16, "fp8": torch.float8_e4m3fn, "int8": torch.int8}[self.fmt])
+        q = q.view(
+            {"bf16": torch.bfloat16, "fp8": torch.float8_e4m3fn, "int8": torch.int8}[self.fmt]
+        )
         q = q.reshape(n, self.layers, self.hidden)
         if self.fmt == "bf16":
             return q, None
@@ -73,9 +77,14 @@ class RowLayout:
 
 
 def write_manifest(out_dir: Path, layout: RowLayout, files: list[tuple[str, int]], **extra) -> None:
-    doc = {"version": 1, "layout": asdict(layout), "row_bytes": layout.row_bytes,
-           "total_rows": sum(r for _, r in files),
-           "files": [{"name": n, "rows": r} for n, r in files], **extra}
+    doc = {
+        "version": 1,
+        "layout": asdict(layout),
+        "row_bytes": layout.row_bytes,
+        "total_rows": sum(r for _, r in files),
+        "files": [{"name": n, "rows": r} for n, r in files],
+        **extra,
+    }
     tmp = out_dir / (MANIFEST + ".tmp")
     tmp.write_text(json.dumps(doc, indent=1))
     tmp.replace(out_dir / MANIFEST)

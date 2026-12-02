@@ -6,6 +6,7 @@ done in windows so files can be deleted (untimed) to bound disk usage.
 Writes are async, so each window waits for all files to land and that drain
 time is included in the wall clock.
 """
+
 import argparse
 import os
 import time
@@ -16,7 +17,9 @@ def wait_for_files(paths, min_bytes, timeout=300.0):
     deadline = time.perf_counter() + timeout
     pending = list(paths)
     while pending and time.perf_counter() < deadline:
-        pending = [p for p in pending if not (os.path.exists(p) and os.path.getsize(p) >= min_bytes)]
+        pending = [
+            p for p in pending if not (os.path.exists(p) and os.path.getsize(p) >= min_bytes)
+        ]
         if pending:
             time.sleep(0.005)
     if pending:
@@ -35,11 +38,18 @@ def main():
     ap.add_argument("--window", type=int, default=2048, help="requests per generate() call")
     ap.add_argument("--warmup-seqs", type=int, default=64)
     ap.add_argument("--out-dir", default="/tmp/harvest/vllm")
-    ap.add_argument("--fsync", action=argparse.BooleanOptionalAction, default=True,
-                    help="fsync each output file so timing includes landing on disk")
+    ap.add_argument(
+        "--fsync",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="fsync each output file so timing includes landing on disk",
+    )
     ap.add_argument("--keep", action="store_true")
-    ap.add_argument("--inproc", action="store_true",
-                    help="VLLM_ENABLE_V1_MULTIPROCESSING=0 (required for --profile)")
+    ap.add_argument(
+        "--inproc",
+        action="store_true",
+        help="VLLM_ENABLE_V1_MULTIPROCESSING=0 (required for --profile)",
+    )
     ap.add_argument("--profile", action="store_true")
     ap.add_argument("--tag", default="")
     ap.add_argument("--run", default="adhoc", help="results label: writes to results/<run>/")

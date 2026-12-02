@@ -6,6 +6,7 @@ on the device, longer than --min-gap-us. Each gap is attributed to:
   - NVTX ranges overlapping it (forward / d2h_copy / disk_write / wait_for_writes ...)
   - OS runtime write-like calls (write, pwrite64, fsync, ...) overlapping it
 """
+
 import argparse
 import sqlite3
 from collections import defaultdict
@@ -33,7 +34,11 @@ def main():
     t = tables(c)
 
     acts = []
-    for tbl in ("CUPTI_ACTIVITY_KIND_KERNEL", "CUPTI_ACTIVITY_KIND_MEMCPY", "CUPTI_ACTIVITY_KIND_MEMSET"):
+    for tbl in (
+        "CUPTI_ACTIVITY_KIND_KERNEL",
+        "CUPTI_ACTIVITY_KIND_MEMCPY",
+        "CUPTI_ACTIVITY_KIND_MEMSET",
+    ):
         if tbl in t:
             acts += c.execute(f"select start, end from {tbl}").fetchall()
     if not acts:
@@ -47,23 +52,37 @@ def main():
             busy[-1][1] = max(busy[-1][1], e)
         else:
             busy.append([s, e])
-    gaps = [(busy[i][1], busy[i + 1][0]) for i in range(len(busy) - 1)
-            if busy[i + 1][0] - busy[i][1] >= args.min_gap_us * 1e3]
+    gaps = [
+        (busy[i][1], busy[i + 1][0])
+        for i in range(len(busy) - 1)
+        if busy[i + 1][0] - busy[i][1] >= args.min_gap_us * 1e3
+    ]
 
     span = busy[-1][1] - busy[0][0]
     busy_ns = sum(e - s for s, e in busy)
     gap_ns = sum(e - s for s, e in gaps)
 
-    dtoh = c.execute("select start, end, bytes from CUPTI_ACTIVITY_KIND_MEMCPY where copyKind=?", (DTOH,)).fetchall() \
-        if "CUPTI_ACTIVITY_KIND_MEMCPY" in t else []
-    nvtx = c.execute("select start, end, text from NVTX_EVENTS where end is not null and text is not null").fetchall() \
-        if "NVTX_EVENTS" in t else []
+    dtoh = (
+        c.execute(
+            "select start, end, bytes from CUPTI_ACTIVITY_KIND_MEMCPY where copyKind=?", (DTOH,)
+        ).fetchall()
+        if "CUPTI_ACTIVITY_KIND_MEMCPY" in t
+        else []
+    )
+    nvtx = (
+        c.execute(
+            "select start, end, text from NVTX_EVENTS where end is not null and text is not null"
+        ).fetchall()
+        if "NVTX_EVENTS" in t
+        else []
+    )
     osrt = []
     if "OSRT_API" in t and "StringIds" in t:
         like = " or ".join("s.value like ?" for _ in WRITE_CALLS)
         osrt = c.execute(
             f"select o.start, o.end, s.value from OSRT_API o join StringIds s on o.nameId=s.id where {like}",
-            [f"{w}%" for w in WRITE_CALLS]).fetchall()
+            [f"{w}%" for w in WRITE_CALLS],
+        ).fetchall()
 
     attr_ns = defaultdict(float)
     rows = []
@@ -84,18 +103,22 @@ def main():
             attr_ns[k] += v
         rows.append((glen, g0, tags))
 
-    print(f"Trace span: {span/1e6:.1f} ms | GPU busy: {busy_ns/span:.1%} | "
-          f"idle in gaps >= {args.min_gap_us:.0f} us: {gap_ns/1e6:.1f} ms ({gap_ns/span:.1%}) "
-          f"across {len(gaps)} gaps")
+    print(
+        f"Trace span: {span / 1e6:.1f} ms | GPU busy: {busy_ns / span:.1%} | "
+        f"idle in gaps >= {args.min_gap_us:.0f} us: {gap_ns / 1e6:.1f} ms ({gap_ns / span:.1%}) "
+        f"across {len(gaps)} gaps"
+    )
     print("\nGap Time By Overlapping Activity (ms, % of trace span; categories overlap)")
     for k, v in sorted(attr_ns.items(), key=lambda kv: -kv[1]):
-        print(f"  {k:<28} {v/1e6:10.1f}  {v/span:6.1%}")
+        print(f"  {k:<28} {v / 1e6:10.1f}  {v / span:6.1%}")
 
     print(f"\nTop {args.top} Gaps")
     t0 = busy[0][0]
     for glen, g0, tags in sorted(rows, key=lambda r: -r[0])[: args.top]:
-        main_tags = ", ".join(f"{k} {v/1e6:.1f}ms" for k, v in sorted(tags.items(), key=lambda kv: -kv[1])[:4])
-        print(f"  t={ (g0-t0)/1e6:9.1f} ms  gap={glen/1e6:8.2f} ms  {main_tags}")
+        main_tags = ", ".join(
+            f"{k} {v / 1e6:.1f}ms" for k, v in sorted(tags.items(), key=lambda kv: -kv[1])[:4]
+        )
+        print(f"  t={(g0 - t0) / 1e6:9.1f} ms  gap={glen / 1e6:8.2f} ms  {main_tags}")
 
 
 if __name__ == "__main__":

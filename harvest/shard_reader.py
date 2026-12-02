@@ -6,6 +6,7 @@ m slices (one copy) so a batch draws from m different random samples; `mix=1`
 yields zero-copy views. Files are read by background threads (reads release the
 GIL) with a bounded readahead.
 """
+
 from __future__ import annotations
 
 import os
@@ -49,9 +50,19 @@ def _read_file(path: Path, rows: int, row_bytes: int) -> np.ndarray:
 
 
 class ShardReader:
-    def __init__(self, out_dir: str | Path, batch_rows: int, *, mix: int = 1, shuffle_files: bool = True,
-                 seed: int = 0, read_threads: int = 4, readahead: int = 4, drop_cache: bool = False,
-                 drop_last: bool = True):
+    def __init__(
+        self,
+        out_dir: str | Path,
+        batch_rows: int,
+        *,
+        mix: int = 1,
+        shuffle_files: bool = True,
+        seed: int = 0,
+        read_threads: int = 4,
+        readahead: int = 4,
+        drop_cache: bool = False,
+        drop_last: bool = True,
+    ):
         self.dir = Path(out_dir)
         self.layout, self.files, self.manifest = read_manifest(self.dir)
         self.batch_rows, self.mix = batch_rows, mix
@@ -60,8 +71,10 @@ class ShardReader:
         self.drop_cache, self.drop_last = drop_cache, drop_last
         self.bytes_read = 0
         if self.drop_last and self.files and batch_rows // mix > max(r for _, r in self.files):
-            raise ValueError(f"batch_rows/mix = {batch_rows // mix} exceeds every shard "
-                             f"(max {max(r for _, r in self.files)} rows); raise mix or lower batch_rows")
+            raise ValueError(
+                f"batch_rows/mix = {batch_rows // mix} exceeds every shard "
+                f"(max {max(r for _, r in self.files)} rows); raise mix or lower batch_rows"
+            )
 
     def _file_order(self):
         order = list(range(len(self.files)))
@@ -128,7 +141,11 @@ class ShardReader:
             hi = min(lo + per, n)
             if self.drop_last and hi - lo < per:
                 break
-            yield group[0][lo:hi] if len(group) == 1 else np.concatenate([a[lo:hi] for a in group], axis=0)
+            yield (
+                group[0][lo:hi]
+                if len(group) == 1
+                else np.concatenate([a[lo:hi] for a in group], axis=0)
+            )
 
     def __iter__(self):
         for rows in self.batches():

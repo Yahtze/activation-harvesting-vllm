@@ -6,6 +6,7 @@ slot is in flight, which is the back-pressure that stops capture from outrunning
 the disk. Slot memory is allocated once (pinned allocation is slow and
 page-locked RAM is scarce), never grown.
 """
+
 from __future__ import annotations
 
 import queue
@@ -19,7 +20,9 @@ class PinnedRing:
         if n_slots < 2:
             raise ValueError("a ring needs at least 2 slots to double-buffer")
         self.slot_bytes = slot_bytes
-        self.bufs = [torch.empty(slot_bytes, dtype=torch.uint8, pin_memory=pinned) for _ in range(n_slots)]
+        self.bufs = [
+            torch.empty(slot_bytes, dtype=torch.uint8, pin_memory=pinned) for _ in range(n_slots)
+        ]
         self._free: queue.Queue[int] = queue.Queue()
         for i in range(n_slots):
             self._free.put(i)

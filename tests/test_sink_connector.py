@@ -2,6 +2,7 @@
 
 Env: MODEL (default meta-llama/Llama-3.2-1B).
 """
+
 import os
 import subprocess
 import sys
@@ -20,9 +21,21 @@ MODEL = os.environ.get("MODEL", "meta-llama/Llama-3.2-1B")
 
 def run_worker(mode: str, out: Path, *extra: str):
     env = {**os.environ, "PYTHONPATH": f"{ROOT}:{os.environ.get('PYTHONPATH', '')}"}
-    subprocess.run([sys.executable, str(ROOT / "tests" / "engine_worker.py"),
-                    "--mode", mode, "--model", MODEL, "--out", str(out), *extra],
-                   check=True, env=env)
+    subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "tests" / "engine_worker.py"),
+            "--mode",
+            mode,
+            "--model",
+            MODEL,
+            "--out",
+            str(out),
+            *extra,
+        ],
+        check=True,
+        env=env,
+    )
     return torch.load(out)
 
 
@@ -52,6 +65,7 @@ def test_bitwise_identical_to_stock_connector(stock, memory):
 def test_matches_hf_reference_within_tolerance(memory):
     # bf16 kernels differ between vLLM and HF, so bitwise equality is not expected here.
     from transformers import AutoModel
+
     model = AutoModel.from_pretrained(MODEL, dtype=torch.bfloat16).cuda().eval()
     for p, h in zip(memory["prompts"], memory["hidden"]):
         with torch.no_grad():
@@ -61,7 +75,9 @@ def test_matches_hf_reference_within_tolerance(memory):
             got = h[:, j].float().cuda()
             cos = torch.nn.functional.cosine_similarity(got, ref, dim=-1)
             rel = (got - ref).norm() / ref.norm()
-            assert cos.min() > 0.99 and cos.mean() > 0.999, f"layer {k}: cos min {cos.min()} mean {cos.mean()}"
+            assert cos.min() > 0.99 and cos.mean() > 0.999, (
+                f"layer {k}: cos min {cos.min()} mean {cos.mean()}"
+            )
             assert rel < 0.05, f"layer {k}: rel L2 {rel}"
 
 
@@ -81,16 +97,20 @@ def test_quantized_capture_matches_bf16(quant, group, stock, tmp_path):
         assert a.shape == b.shape, f"seq {i}"
         for j in range(b.shape[1]):
             cos = torch.nn.functional.cosine_similarity(a[:, j].float(), b[:, j].float(), dim=-1)
-            assert cos.mean() > 0.999 and cos.min() > 0.99, f"seq {i} layer {j}: cos mean {cos.mean()} min {cos.min()}"
+            assert cos.mean() > 0.999 and cos.min() > 0.99, (
+                f"seq {i} layer {j}: cos mean {cos.mean()} min {cos.min()}"
+            )
 
 
 def test_shard_sink_bf16_rows_are_the_stock_rows_shuffled(stock, tmp_path):
     """Same multiset of token records as the stock capture, bitwise, in a different order."""
     import numpy as np
+
     r = run_worker("shard", tmp_path / "r.pt")
     rows = r["rows"].numpy()
-    ref = np.concatenate([h.reshape(h.shape[0], -1).contiguous().view(torch.uint8).numpy()
-                          for h in stock["hidden"]])
+    ref = np.concatenate(
+        [h.reshape(h.shape[0], -1).contiguous().view(torch.uint8).numpy() for h in stock["hidden"]]
+    )
     assert rows.shape == ref.shape, (rows.shape, ref.shape)
     void = np.dtype((np.void, rows.shape[1]))
     assert np.array_equal(np.sort(rows.view(void).ravel()), np.sort(ref.view(void).ravel()))
@@ -102,10 +122,12 @@ def test_shard_sink_bf16_rows_are_the_stock_rows_shuffled(stock, tmp_path):
 def test_shard_sink_fp8_rows_match_stock_tokens(stock, tmp_path):
     """Quantized records (codes + group scales) decode back to the stock tokens, each used once."""
     from harvest.shard_format import RowLayout
+
     r = run_worker("shard", tmp_path / "r.pt", "--quant", "fp8", "--quant-group", "128")
     lay = RowLayout(**r["layout"])
     q, s = lay.decode(r["rows"].numpy())
     from harvest.quant import dequantize
+
     got = dequantize(q, s).float().reshape(q.shape[0], -1)
     ref = torch.cat([h.reshape(h.shape[0], -1) for h in stock["hidden"]]).float()
     assert got.shape == ref.shape

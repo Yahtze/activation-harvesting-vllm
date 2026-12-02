@@ -16,6 +16,7 @@ elements ("per-token"); `group=G` means one scale per G contiguous elements
 `quantize_reference` / `dequantize` are plain torch and define the semantics
 that the kernel is tested against (dequantize is also what readers use).
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -37,10 +38,10 @@ _EPS = 1e-12  # amax floor so all-zero groups get a finite, nonzero scale
 
 @dataclass
 class Quantized:
-    q: torch.Tensor        # [T, L, H] float8_e4m3fn or int8
-    scales: torch.Tensor   # [T, L, H // group] float32
+    q: torch.Tensor  # [T, L, H] float8_e4m3fn or int8
+    scales: torch.Tensor  # [T, L, H // group] float32
     fmt: str
-    group: int             # elements per scale (== H for per-token)
+    group: int  # elements per scale (== H for per-token)
 
 
 def _resolve_group(hidden: int, group: int) -> int:
@@ -60,6 +61,7 @@ def out_dtype(fmt: str) -> torch.dtype:
 
 # ---------------------------------------------------------------- reference
 
+
 def quantize_reference(x: torch.Tensor, fmt: str, group: int = 0) -> Quantized:
     """Pure-torch semantics for x of shape [T, L, H]."""
     T, L, H = x.shape
@@ -78,7 +80,9 @@ def quantize_reference(x: torch.Tensor, fmt: str, group: int = 0) -> Quantized:
     return Quantized(q.reshape(T, L, H), scale.squeeze(-1).contiguous(), fmt, g)
 
 
-def dequantize(q: torch.Tensor, scales: torch.Tensor, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+def dequantize(
+    q: torch.Tensor, scales: torch.Tensor, dtype: torch.dtype = torch.bfloat16
+) -> torch.Tensor:
     T, L, H = q.shape
     ng = scales.shape[-1]
     x = q.float().reshape(T, L, ng, H // ng) * scales.float().unsqueeze(-1)
@@ -91,18 +95,30 @@ if triton is not None:
 
     @triton.jit
     def _quant_kernel(
-        src_ptr, slots_ptr, q_ptr, s_ptr,
-        n_srows, L, NG, H, block_size,
-        stride_b, stride_l, stride_t,
-        GATHER: tl.constexpr, FMT_FP8: tl.constexpr,
-        G: tl.constexpr, BLOCK_G: tl.constexpr, ROWS: tl.constexpr,
+        src_ptr,
+        slots_ptr,
+        q_ptr,
+        s_ptr,
+        n_srows,
+        L,
+        NG,
+        H,
+        block_size,
+        stride_b,
+        stride_l,
+        stride_t,
+        GATHER: tl.constexpr,
+        FMT_FP8: tl.constexpr,
+        G: tl.constexpr,
+        BLOCK_G: tl.constexpr,
+        ROWS: tl.constexpr,
     ):
         # One "scale row" = one group of G elements. A program handles ROWS of them.
         pid = tl.program_id(0).to(tl.int64)
         j = pid * ROWS + tl.arange(0, ROWS).to(tl.int64)
         rmask = j < n_srows
-        row = j // NG                    # (token, layer) row index
-        g = j - row * NG                 # group within the row
+        row = j // NG  # (token, layer) row index
+        g = j - row * NG  # group within the row
         t = row // L
         l = row - t * L
 
@@ -142,8 +158,15 @@ def default_launch(group: int) -> tuple[int, int]:
     return rows, 4
 
 
-def quantize(src: torch.Tensor, fmt: str, group: int = 0, *, slots: torch.Tensor | None = None,
-             rows: int | None = None, num_warps: int | None = None) -> Quantized:
+def quantize(
+    src: torch.Tensor,
+    fmt: str,
+    group: int = 0,
+    *,
+    slots: torch.Tensor | None = None,
+    rows: int | None = None,
+    num_warps: int | None = None,
+) -> Quantized:
     """Quantize on the GPU.
 
     src:   paged cache [num_blocks, L, block_size, H] (with `slots`, int64 global
@@ -158,7 +181,9 @@ def quantize(src: torch.Tensor, fmt: str, group: int = 0, *, slots: torch.Tensor
         T, L, H = src.shape
         bs, sb, sl, st = 1, 0, 0, 0
     else:
-        assert src.dim() == 4 and src.stride(-1) == 1, "cache must be [B, L, bs, H] with unit last stride"
+        assert src.dim() == 4 and src.stride(-1) == 1, (
+            "cache must be [B, L, bs, H] with unit last stride"
+        )
         assert slots.dtype == torch.int64 and slots.is_cuda
         _, L, bs, H = src.shape
         sb, sl, st = src.stride(0), src.stride(1), src.stride(2)
@@ -172,10 +197,23 @@ def quantize(src: torch.Tensor, fmt: str, group: int = 0, *, slots: torch.Tensor
         r, w = default_launch(g)
         r = rows or r
         _quant_kernel[(triton.cdiv(n_srows, r),)](
-            src, slots if slots is not None else src, q, scales,
-            n_srows, L, ng, H, bs, sb, sl, st,
-            GATHER=slots is not None, FMT_FP8=(fmt == "fp8"),
-            G=g, BLOCK_G=triton.next_power_of_2(g), ROWS=r,
+            src,
+            slots if slots is not None else src,
+            q,
+            scales,
+            n_srows,
+            L,
+            ng,
+            H,
+            bs,
+            sb,
+            sl,
+            st,
+            GATHER=slots is not None,
+            FMT_FP8=(fmt == "fp8"),
+            G=g,
+            BLOCK_G=triton.next_power_of_2(g),
+            ROWS=r,
             num_warps=num_warps or w,
         )
     return Quantized(q, scales, fmt, g)

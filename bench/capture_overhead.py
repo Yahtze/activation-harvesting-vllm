@@ -12,6 +12,7 @@ Configs, each in its own subprocess for clean GPU memory:
 Gate: overhead of null/d2h vs noop (connector's own cost) must be < 3%.
 Also reported: overhead vs plain (total cost of extraction).
 """
+
 import argparse
 import json
 import os
@@ -25,8 +26,14 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "bench"))
 
 # name -> (engine mode, quant, quant_group); quant configs show the in-line kernel's cost and D2H savings
-QUANT_CFG = {"null_fp8": ("null", "fp8"), "d2h_fp8": ("d2h", "fp8"), "d2h_int8": ("d2h", "int8"),
-             "ring": ("ring", "none"), "shard": ("shard", "none"), "shard_fp8": ("shard", "fp8")}
+QUANT_CFG = {
+    "null_fp8": ("null", "fp8"),
+    "d2h_fp8": ("d2h", "fp8"),
+    "d2h_int8": ("d2h", "int8"),
+    "ring": ("ring", "none"),
+    "shard": ("shard", "none"),
+    "shard_fp8": ("shard", "fp8"),
+}
 CONFIGS = ["plain", "noop", "null", "d2h", *QUANT_CFG]
 
 
@@ -47,8 +54,16 @@ def worker(args):
     sp = SamplingParams(max_tokens=1)
     mode, quant = QUANT_CFG.get(args.config, (args.config, "none"))
     extra = {"shard_dir": "/tmp/harvest/shards_overhead"} if mode == "shard" else None
-    llm = make_llm(args.model, mode, layers, quant=quant, extra=extra, max_model_len=args.seq_len + 1,
-                   max_batched_tokens=args.max_batched_tokens, gpu_mem_util=args.gpu_mem_util)
+    llm = make_llm(
+        args.model,
+        mode,
+        layers,
+        quant=quant,
+        extra=extra,
+        max_model_len=args.seq_len + 1,
+        max_batched_tokens=args.max_batched_tokens,
+        gpu_mem_util=args.gpu_mem_util,
+    )
 
     llm.generate(prompts[:64], sp, use_tqdm=False)  # warmup
     if mode in ("ring", "shard"):
@@ -68,8 +83,9 @@ def worker(args):
         rates.append(n_seq * args.seq_len / (time.perf_counter() - t0))
         if mode == "shard":
             sink_connector.SINK.discard_files()  # untimed; bounds disk use
-    Path(args.out).write_text(json.dumps({"config": args.config, "rates": rates,
-                                          "stats": sink_connector.sink_stats()}))
+    Path(args.out).write_text(
+        json.dumps({"config": args.config, "rates": rates, "stats": sink_connector.sink_stats()})
+    )
 
 
 def main():
@@ -100,11 +116,19 @@ def main():
 
     res = {}
     from common import results_dir
+
     out_dir = results_dir(args.run)
     for cfg in configs:
         out = out_dir / f"overhead_{cfg}.json"
-        cmd = [sys.executable, __file__, "--config", cfg, "--out", str(out),
-               *[a for a in sys.argv[1:]]]
+        cmd = [
+            sys.executable,
+            __file__,
+            "--config",
+            cfg,
+            "--out",
+            str(out),
+            *[a for a in sys.argv[1:]],
+        ]
         subprocess.run(cmd, check=True, env={**os.environ, "PYTHONPATH": str(ROOT)})
         j = json.loads(out.read_text())
         res[cfg] = median(j["rates"])
@@ -113,8 +137,10 @@ def main():
             if k in st:
                 print(f"[{cfg}] {k}: {st[k]}")
         if st.get("bytes_raw"):
-            print(f"[{cfg}] captured {st['bytes']/1e9:.2f} GB of {st['bytes_raw']/1e9:.2f} GB bf16-equivalent "
-                  f"({st['bytes']/st['bytes_raw']:.2f}x), CPU {st['cpu_s']:.2f}s")
+            print(
+                f"[{cfg}] captured {st['bytes'] / 1e9:.2f} GB of {st['bytes_raw'] / 1e9:.2f} GB bf16-equivalent "
+                f"({st['bytes'] / st['bytes_raw']:.2f}x), CPU {st['cpu_s']:.2f}s"
+            )
 
     rows = ["| Config | Prefill Tokens/s | vs Plain | vs No-Op Connector |", "|---|---|---|---|"]
     for cfg in configs:
@@ -129,8 +155,10 @@ def main():
         print("Gate skipped: needs noop and at least one of null/d2h.")
         return
     worst = max((1 - res[c] / res["noop"]) for c in gated)
-    print(f"Connector overhead (worst of {'/'.join(gated)} vs noop): {worst*100:.2f}%  "
-          f"{'PASS' if worst < 0.03 else 'FAIL'} (<3%)")
+    print(
+        f"Connector overhead (worst of {'/'.join(gated)} vs noop): {worst * 100:.2f}%  "
+        f"{'PASS' if worst < 0.03 else 'FAIL'} (<3%)"
+    )
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ manifest written). Always runs in-process (the sink lives in the engine process)
 Profile with: RUN=<label> profile/nsys_run.sh shard <model> <max_tokens> then
 profile/analyze_overlap.py on the sqlite export.
 """
+
 import argparse
 import os
 import shutil
@@ -34,9 +35,13 @@ def main():
     ap.add_argument("--flush-threads", type=int, default=2)
     ap.add_argument("--out-dir", default="/tmp/harvest/shards")
     ap.add_argument("--fsync", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--keep", action="store_true", help="keep the shards (needed for read_shards.py)")
+    ap.add_argument(
+        "--keep", action="store_true", help="keep the shards (needed for read_shards.py)"
+    )
     ap.add_argument("--profile", action="store_true")
-    ap.add_argument("--inproc", action="store_true", help="accepted for nsys_run.sh symmetry; always in-process")
+    ap.add_argument(
+        "--inproc", action="store_true", help="accepted for nsys_run.sh symmetry; always in-process"
+    )
     ap.add_argument("--tag", default="")
     ap.add_argument("--run", default="adhoc", help="results label: writes to results/<run>/")
     args = ap.parse_args()
@@ -73,13 +78,25 @@ def main():
     layers = layer_ids(cfg.num_hidden_layers)
     mon = Monitor()
     gpu = mon.gpu_info()
-    llm = make_llm(args.model, "shard", layers, max_model_len=args.seq_len + 1,
-                   max_batched_tokens=args.max_batched_tokens, gpu_mem_util=args.gpu_mem_util,
-                   quant=args.quant, quant_group=args.quant_group,
-                   extra={"shard_dir": str(out), "num_shards": args.num_shards,
-                          "shard_tokens": args.shard_tokens, "ring_slots": args.ring_slots,
-                          "scatter_threads": args.scatter_threads, "flush_threads": args.flush_threads,
-                          "shard_fsync": args.fsync})
+    llm = make_llm(
+        args.model,
+        "shard",
+        layers,
+        max_model_len=args.seq_len + 1,
+        max_batched_tokens=args.max_batched_tokens,
+        gpu_mem_util=args.gpu_mem_util,
+        quant=args.quant,
+        quant_group=args.quant_group,
+        extra={
+            "shard_dir": str(out),
+            "num_shards": args.num_shards,
+            "shard_tokens": args.shard_tokens,
+            "ring_slots": args.ring_slots,
+            "scatter_threads": args.scatter_threads,
+            "flush_threads": args.flush_threads,
+            "shard_fsync": args.fsync,
+        },
+    )
     sp = SamplingParams(max_tokens=1)
 
     def prompts(lo, hi):
@@ -116,16 +133,32 @@ def main():
     bytes_written = sum(f.stat().st_size for f in files)
     done_tokens = n_seq * args.seq_len
     result = {
-        "name": f"shard_capture{args.tag}", "model": args.model, "layers": layers,
-        "tokens": done_tokens, "seq_len": args.seq_len, "max_batched_tokens": args.max_batched_tokens,
-        "quant": args.quant, "quant_group": args.quant_group, "num_shards": args.num_shards,
-        "shard_tokens": args.shard_tokens, "ring_slots": args.ring_slots, "fsync": args.fsync,
-        "wall_s": wall, "generate_s": t_gen, "drain_s": wall - t_gen,
-        "tokens_per_s": done_tokens / wall, "bytes_written": bytes_written, "files": len(files),
+        "name": f"shard_capture{args.tag}",
+        "model": args.model,
+        "layers": layers,
+        "tokens": done_tokens,
+        "seq_len": args.seq_len,
+        "max_batched_tokens": args.max_batched_tokens,
+        "quant": args.quant,
+        "quant_group": args.quant_group,
+        "num_shards": args.num_shards,
+        "shard_tokens": args.shard_tokens,
+        "ring_slots": args.ring_slots,
+        "fsync": args.fsync,
+        "wall_s": wall,
+        "generate_s": t_gen,
+        "drain_s": wall - t_gen,
+        "tokens_per_s": done_tokens / wall,
+        "bytes_written": bytes_written,
+        "files": len(files),
         "disk_write_logical_mbps": bytes_written / wall / 1e6,
         "bytes_per_token": bytes_written / max(done_tokens, 1),
-        "ring": ring_stats, "sink": sink_stats, "capture_cpu_s": st["cpu_s"] - base["cpu_s"],
-        **mon.summary(), **gpu, **env_info(),
+        "ring": ring_stats,
+        "sink": sink_stats,
+        "capture_cpu_s": st["cpu_s"] - base["cpu_s"],
+        **mon.summary(),
+        **gpu,
+        **env_info(),
     }
     save_result(f"shard_capture{args.tag}_{slug(args.model)}", result, mon, args.run)
     if not args.keep:

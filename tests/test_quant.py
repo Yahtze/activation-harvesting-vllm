@@ -1,4 +1,5 @@
 """Kernel tests. Reference tests run on CPU; kernel tests need CUDA + triton (no vLLM)."""
+
 import pytest
 import torch
 
@@ -61,9 +62,14 @@ def test_kernel_handles_noncontiguous_cache_strides():
 @gpu
 def test_kernel_empty_and_outliers():
     src = torch.randn(4, 3, 16, 896, device="cuda", dtype=torch.bfloat16)
-    assert hq.quantize(src, "fp8", slots=torch.empty(0, dtype=torch.int64, device="cuda")).q.shape[0] == 0
+    assert (
+        hq.quantize(src, "fp8", slots=torch.empty(0, dtype=torch.int64, device="cuda")).q.shape[0]
+        == 0
+    )
     src[..., 5] *= 1000
     slots = torch.arange(64, device="cuda")
     for fmt in hq.FORMATS:
         got = hq.quantize(src, fmt, slots=slots)
-        assert cosine(hq.dequantize(got.q, got.scales), src[slots // 16, :, slots % 16]).min() > 0.999
+        assert (
+            cosine(hq.dequantize(got.q, got.scales), src[slots // 16, :, slots % 16]).min() > 0.999
+        )

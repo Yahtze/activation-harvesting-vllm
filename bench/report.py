@@ -1,4 +1,5 @@
 """Build the baseline table from results/*.json."""
+
 import argparse
 import json
 
@@ -8,10 +9,13 @@ COLS = [
     ("Run", lambda r: r.get("run", "-")),
     ("Path", lambda r: r["name"]),
     ("Model", lambda r: r["model"].split("/")[-1]),
-    ("Tokens", lambda r: f"{r['tokens']/1e6:.2f}M"),
+    ("Tokens", lambda r: f"{r['tokens'] / 1e6:.2f}M"),
     ("Tokens/s", lambda r: f"{r['tokens_per_s']:,.0f}"),
     ("Peak VRAM (GiB)", lambda r: f"{r['peak_vram_gib']:.1f}"),
-    ("PCIe D2H Avg/Peak (GB/s)", lambda r: f"{r['pcie_d2h_avg_gbps']:.2f} / {r['pcie_d2h_peak_gbps']:.2f}"),
+    (
+        "PCIe D2H Avg/Peak (GB/s)",
+        lambda r: f"{r['pcie_d2h_avg_gbps']:.2f} / {r['pcie_d2h_peak_gbps']:.2f}",
+    ),
     ("Disk Write Avg (MB/s)", lambda r: f"{r['disk_write_logical_mbps']:,.0f}"),
     ("Disk Write Sys Peak (MB/s)", lambda r: f"{r['disk_write_sys_peak_mbps']:,.0f}"),
     ("GPU Util Avg (%)", lambda r: f"{r['gpu_util_avg_pct']:.0f}"),
@@ -24,8 +28,11 @@ def main():
     args = ap.parse_args()
     base = RESULTS_DIR / args.run if args.run else RESULTS_DIR
     pattern = "*.json" if args.run else "*/*.json"
-    rows = [r for r in (json.loads(p.read_text()) for p in sorted(base.glob(pattern)))
-            if "tokens_per_s" in r and "name" in r]
+    rows = [
+        r
+        for r in (json.loads(p.read_text()) for p in sorted(base.glob(pattern)))
+        if "tokens_per_s" in r and "name" in r
+    ]
     if not rows:
         raise SystemExit("No results found")
     g = rows[0]

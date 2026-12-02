@@ -3,6 +3,7 @@
 Deliberately unoptimized (pageable host memory, no overlap), but it uses the
 base model (no lm_head) so it is not a strawman on logits.
 """
+
 import argparse
 import time
 from pathlib import Path
@@ -39,10 +40,16 @@ def main():
     ap.add_argument("--warmup-batches", type=int, default=3)
     ap.add_argument("--window", type=int, default=64, help="batches between untimed cleanups")
     ap.add_argument("--out-dir", default="/tmp/harvest/hf")
-    ap.add_argument("--fsync", action=argparse.BooleanOptionalAction, default=True,
-                    help="fsync each shard so timing includes landing on disk")
+    ap.add_argument(
+        "--fsync",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="fsync each shard so timing includes landing on disk",
+    )
     ap.add_argument("--keep", action="store_true", help="keep shards on disk")
-    ap.add_argument("--profile", action="store_true", help="cudaProfilerStart/Stop around timed region")
+    ap.add_argument(
+        "--profile", action="store_true", help="cudaProfilerStart/Stop around timed region"
+    )
     ap.add_argument("--tag", default="")
     ap.add_argument("--run", default="adhoc", help="results label: writes to results/<run>/")
     args = ap.parse_args()
@@ -78,7 +85,12 @@ def main():
         nvtx_pop()
         nvtx_push("disk_write")
         save_file(
-            {"hidden_states": host, "token_ids": torch.from_numpy(tokens[i : i + args.batch_size].astype(np.int64)).flatten()},
+            {
+                "hidden_states": host,
+                "token_ids": torch.from_numpy(
+                    tokens[i : i + args.batch_size].astype(np.int64)
+                ).flatten(),
+            },
             str(out / f"{i:08d}.safetensors"),
         )
         if args.fsync:
@@ -124,8 +136,12 @@ def main():
         "wall_s": wall,
         "tokens_per_s": done_tokens / wall,
         "device": device,
-        "torch_peak_alloc_gib": torch.cuda.max_memory_allocated() / 2**30 if device == "cuda" else 0.0,
-        "torch_peak_reserved_gib": torch.cuda.max_memory_reserved() / 2**30 if device == "cuda" else 0.0,
+        "torch_peak_alloc_gib": torch.cuda.max_memory_allocated() / 2**30
+        if device == "cuda"
+        else 0.0,
+        "torch_peak_reserved_gib": torch.cuda.max_memory_reserved() / 2**30
+        if device == "cuda"
+        else 0.0,
         "bytes_written": bytes_written,
         "disk_write_logical_mbps": bytes_written / wall / 1e6,
         **mon.summary(),

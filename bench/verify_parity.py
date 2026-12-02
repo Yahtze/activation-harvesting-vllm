@@ -3,6 +3,7 @@
 Confirms the layer-id convention is identical in both paths before trusting
 the throughput comparison.
 """
+
 import argparse
 import tempfile
 
@@ -29,24 +30,37 @@ def main():
 
     with tempfile.TemporaryDirectory() as tmp:
         llm = LLM(
-            model=args.model, dtype="bfloat16", max_model_len=args.seq_len + 1,
-            enable_chunked_prefill=False, enable_prefix_caching=False, gpu_memory_utilization=0.4,
-            speculative_config={"method": "extract_hidden_states", "num_speculative_tokens": 1,
-                                "draft_model_config": {"hf_config": {"eagle_aux_hidden_state_layer_ids": layers}}},
+            model=args.model,
+            dtype="bfloat16",
+            max_model_len=args.seq_len + 1,
+            enable_chunked_prefill=False,
+            enable_prefix_caching=False,
+            gpu_memory_utilization=0.4,
+            speculative_config={
+                "method": "extract_hidden_states",
+                "num_speculative_tokens": 1,
+                "draft_model_config": {"hf_config": {"eagle_aux_hidden_state_layer_ids": layers}},
+            },
             kv_transfer_config=KVTransferConfig(
-                kv_connector="ExampleHiddenStatesConnector", kv_role="kv_producer",
-                kv_connector_extra_config={"shared_storage_path": tmp}),
+                kv_connector="ExampleHiddenStatesConnector",
+                kv_role="kv_producer",
+                kv_connector_extra_config={"shared_storage_path": tmp},
+            ),
         )
-        outs = llm.generate([{"prompt_token_ids": t.tolist()} for t in tokens],
-                            SamplingParams(max_tokens=1), use_tqdm=False)
+        outs = llm.generate(
+            [{"prompt_token_ids": t.tolist()} for t in tokens],
+            SamplingParams(max_tokens=1),
+            use_tqdm=False,
+        )
         got = [conn.load_hidden_states(o.kv_transfer_params["hidden_states_path"]) for o in outs]
         del llm
         torch.cuda.empty_cache()
 
     model = AutoModel.from_pretrained(args.model, torch_dtype=torch.bfloat16).cuda().eval()
     with torch.no_grad():
-        hs = model(input_ids=torch.from_numpy(tokens.astype(np.int64)).cuda(),
-                   output_hidden_states=True).hidden_states
+        hs = model(
+            input_ids=torch.from_numpy(tokens.astype(np.int64)).cuda(), output_hidden_states=True
+        ).hidden_states
     for s, g in enumerate(got):
         v = g["hidden_states"].float().cuda()  # [T, L, H]
         for j, k in enumerate(layers):
