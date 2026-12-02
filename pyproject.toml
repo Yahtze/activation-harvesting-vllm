@@ -41,3 +41,4 @@ import-not-found = "ignore"
 "bench/quant_bench.py" = ["B023"]
 "harvest/quant.py" = ["E741"]
 "tests/test_shard_sink.py" = ["E402"]
+"tests/test_sae.py" = ["E402"]
