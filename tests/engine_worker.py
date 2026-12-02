@@ -27,6 +27,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", required=True, choices=["stock", "null", "d2h", "memory", "noop"])
     ap.add_argument("--model", default="meta-llama/Llama-3.2-1B")
+    ap.add_argument("--quant", default="none", choices=["none", "fp8", "int8"])
+    ap.add_argument("--quant-group", type=int, default=0)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -45,7 +47,8 @@ def main():
     sp = SamplingParams(max_tokens=1)
 
     with tempfile.TemporaryDirectory() as tmp:
-        llm = make_llm(args.model, args.mode, layers, stock_dir=tmp)
+        llm = make_llm(args.model, args.mode, layers, stock_dir=tmp,
+                       quant=args.quant, quant_group=args.quant_group)
         outs = [llm.generate([{"prompt_token_ids": p}], sp, use_tqdm=False)[0] for p in prompts]
         llm.generate([{"prompt_token_ids": prompts[0]}], sp, use_tqdm=False)  # flush trailing capture
         torch.cuda.synchronize()
@@ -62,7 +65,12 @@ def main():
                 while cid not in sink_connector.CAPTURED and time.time() < deadline:
                     time.sleep(0.05)
                 torch.cuda.synchronize()
-                result["hidden"].append(sink_connector.CAPTURED[cid].clone())
+                c = sink_connector.CAPTURED[cid]
+                if args.quant == "none":
+                    result["hidden"].append(c.clone())
+                else:  # dequantize to bf16 so tests compare like with like
+                    from harvest.quant import dequantize
+                    result["hidden"].append(dequantize(c.q.cuda(), c.scales.cuda()).cpu())
         else:  # null / d2h / noop: smoke only
             result["stats"] = dict(sink_connector.STATS)
     torch.save(result, args.out)

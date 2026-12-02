@@ -19,7 +19,8 @@ def ensure_importable():
 
 def make_llm(model: str, mode: str, layers: list[int], *, max_model_len: int = 512,
              max_batched_tokens: int = 16384, gpu_mem_util: float = 0.4,
-             stock_dir: str | None = None, enable_chunked_prefill: bool = False):
+             stock_dir: str | None = None, enable_chunked_prefill: bool = False,
+             quant: str = "none", quant_group: int = 0):
     """mode: plain (no extraction) | stock (ExampleHiddenStatesConnector) | sink modes."""
     ensure_importable()
     from vllm import LLM
@@ -48,5 +49,6 @@ def make_llm(model: str, mode: str, layers: list[int], *, max_model_len: int = 5
             kv_connector="SinkHiddenStatesConnector",
             kv_connector_module_path="harvest.sink_connector",
             kv_role="kv_producer",
-            kv_connector_extra_config={"sink_mode": mode})
+            kv_connector_extra_config={"sink_mode": mode, "quant": quant,
+                                       "quant_group": quant_group})
     return LLM(**kw)

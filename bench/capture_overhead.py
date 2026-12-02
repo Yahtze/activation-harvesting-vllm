@@ -5,6 +5,7 @@ Configs, each in its own subprocess for clean GPU memory:
   noop   extract_hidden_states + our connector, no capture   (B)
   null   (B) + packed gather, discarded                (C1)
   d2h    (B) + packed gather + D2H, discarded          (C2)
+  null_fp8 / d2h_fp8 / d2h_int8   same with the fused quantize kernel (per-token scales)
 Gate: overhead of null/d2h vs noop (connector's own cost) must be < 3%.
 Also reported: overhead vs plain (total cost of extraction).
 """
@@ -20,7 +21,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "bench"))
 
-CONFIGS = ["plain", "noop", "null", "d2h"]
+# name -> (engine mode, quant, quant_group); quant configs show the in-line kernel's cost and D2H savings
+QUANT_CFG = {"null_fp8": ("null", "fp8"), "d2h_fp8": ("d2h", "fp8"), "d2h_int8": ("d2h", "int8")}
+CONFIGS = ["plain", "noop", "null", "d2h", *QUANT_CFG]
 
 
 def worker(args):
@@ -38,7 +41,8 @@ def worker(args):
     n_seq = min(len(tokens), args.max_tokens // args.seq_len)
     prompts = [{"prompt_token_ids": tokens[i].tolist()} for i in range(n_seq)]
     sp = SamplingParams(max_tokens=1)
-    llm = make_llm(args.model, args.config, layers, max_model_len=args.seq_len + 1,
+    mode, quant = QUANT_CFG.get(args.config, (args.config, "none"))
+    llm = make_llm(args.model, mode, layers, quant=quant, max_model_len=args.seq_len + 1,
                    max_batched_tokens=args.max_batched_tokens, gpu_mem_util=args.gpu_mem_util)
 
     llm.generate(prompts[:64], sp, use_tqdm=False)  # warmup
@@ -88,7 +92,12 @@ def main():
         cmd = [sys.executable, __file__, "--config", cfg, "--out", str(out),
                *[a for a in sys.argv[1:]]]
         subprocess.run(cmd, check=True, env={**os.environ, "PYTHONPATH": str(ROOT)})
-        res[cfg] = median(json.loads(out.read_text())["rates"])
+        j = json.loads(out.read_text())
+        res[cfg] = median(j["rates"])
+        st = j["stats"]
+        if st.get("bytes_raw"):
+            print(f"[{cfg}] captured {st['bytes']/1e9:.2f} GB of {st['bytes_raw']/1e9:.2f} GB bf16-equivalent "
+                  f"({st['bytes']/st['bytes_raw']:.2f}x), CPU {st['cpu_s']:.2f}s")
 
     rows = ["| Config | Prefill Tokens/s | vs Plain | vs No-Op Connector |", "|---|---|---|---|"]
     for cfg in configs:

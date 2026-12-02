@@ -14,6 +14,11 @@ tensor on a side CUDA stream, optionally copied D2H, then dropped.
   d2h     gather + async D2H into a reusable pinned buffer, discard
   memory  gather + D2H, keep per-request tensors in CAPTURED (tests)
 
+`quant` (extra config, default "none"): "fp8" or "int8" replaces the bf16 gather
+with the fused gather+quantize kernel in harvest/quant.py, so D2H moves ~half
+the bytes. `quant_group` is elements per scale (0 = one scale per token/layer
+row). With quant on, CAPTURED holds `Quantized` slices (q + fp32 scales).
+
 Load with kv_connector="SinkHiddenStatesConnector",
 kv_connector_module_path="harvest.sink_connector".
 """
@@ -41,6 +46,8 @@ from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
 
+from harvest import quant as hq
+
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -51,8 +58,9 @@ logger = init_logger(__name__)
 SINK_MODES = ("noop", "null", "d2h", "memory")
 
 # Populated in the worker process (use VLLM_ENABLE_V1_MULTIPROCESSING=0 to read).
-CAPTURED: dict[str, torch.Tensor] = {}
-STATS = {"calls": 0, "tokens": 0, "bytes": 0, "cpu_s": 0.0}
+CAPTURED: dict[str, "torch.Tensor | hq.Quantized"] = {}
+# bytes = what the capture path produced (and D2H moves); bytes_raw = bf16 equivalent
+STATS = {"calls": 0, "tokens": 0, "bytes": 0, "bytes_raw": 0, "cpu_s": 0.0}
 
 
 @dataclass(slots=True)
@@ -78,6 +86,10 @@ class SinkHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         self.mode: str = self._kv_transfer_config.get_from_extra_config("sink_mode", "null")
         if self.mode not in SINK_MODES:
             raise ValueError(f"sink_mode must be one of {SINK_MODES}, got {self.mode!r}")
+        self.quant: str = self._kv_transfer_config.get_from_extra_config("quant", "none")
+        self.quant_group: int = int(self._kv_transfer_config.get_from_extra_config("quant_group", 0))
+        if self.quant not in ("none", *hq.FORMATS):
+            raise ValueError(f"quant must be none/{'/'.join(hq.FORMATS)}, got {self.quant!r}")
         assert vllm_config.speculative_config is not None, (
             "SinkHiddenStatesConnector requires the 'extract_hidden_states' speculative method")
 
@@ -87,8 +99,8 @@ class SinkHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         self._kv_cache: torch.Tensor | None = None
         self._is_tp_rank_zero = True
         self._copy_stream: torch.cuda.Stream | None = None
-        self._pinned: torch.Tensor | None = None
-        self._inflight: dict[str, tuple[torch.cuda.Event, torch.Tensor | None]] = {}
+        self._pinned: dict[str, torch.Tensor] = {}
+        self._inflight: dict[str, tuple[torch.cuda.Event, tuple[torch.Tensor, ...]]] = {}
         self._accumulated_finished_req_ids: set[str] = set()
 
     # ------------------------------------------------------------ worker
@@ -145,30 +157,43 @@ class SinkHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         stream.wait_event(ready)  # copy stream sees the forward's cache writes
         with torch.cuda.stream(stream):
             slot_gpu = torch.from_numpy(slot_np).pin_memory().to(self._kv_cache.device, non_blocking=True)
-            packed = self._kv_cache[slot_gpu // bs, :, slot_gpu % bs]  # [total, layers, hidden]
-            host = None
+            if self.quant != "none":
+                qt = hq.quantize(self._kv_cache, self.quant, self.quant_group, slots=slot_gpu)
+                tensors = {"q": qt.q, "scales": qt.scales}
+            else:
+                qt = None
+                tensors = {"x": self._kv_cache[slot_gpu // bs, :, slot_gpu % bs]}  # [total, layers, hidden]
+            hosts: dict[str, torch.Tensor] = {}
             if self.mode in ("d2h", "memory"):
-                if self.mode == "memory":
-                    host = torch.empty(packed.shape, dtype=packed.dtype, pin_memory=True)
-                else:
-                    need = packed.numel()
-                    if self._pinned is None or self._pinned.numel() < need:
-                        self._pinned = torch.empty(need, dtype=packed.dtype, pin_memory=True)
-                    host = self._pinned[:need].view(packed.shape)
-                host.copy_(packed, non_blocking=True)
+                for name, t in tensors.items():
+                    if self.mode == "memory":
+                        h = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+                    else:
+                        buf = self._pinned.get(name)
+                        if buf is None or buf.numel() < t.numel():
+                            buf = self._pinned[name] = torch.empty(t.numel(), dtype=t.dtype, pin_memory=True)
+                        h = buf[: t.numel()].view(t.shape)
+                    h.copy_(t, non_blocking=True)
+                    hosts[name] = h
             done = torch.cuda.Event()
             done.record(stream)
 
-        # keep the gathered tensor alive until its event completes
+        # keep the gathered tensors alive until their event completes
+        keep = tuple(tensors.values())
         off = 0
         for p in pendings:
-            self._inflight[p.req_id] = (done, packed)
-            if self.mode == "memory" and host is not None:
-                CAPTURED[p.req_id] = host[off : off + p.num_tokens]
+            self._inflight[p.req_id] = (done, keep)
+            if self.mode == "memory" and hosts:
+                sl = slice(off, off + p.num_tokens)
+                if qt is not None:
+                    CAPTURED[p.req_id] = hq.Quantized(hosts["q"][sl], hosts["scales"][sl], qt.fmt, qt.group)
+                else:
+                    CAPTURED[p.req_id] = hosts["x"][sl]
             off += p.num_tokens
         STATS["calls"] += 1
         STATS["tokens"] += total
-        STATS["bytes"] += packed.numel() * packed.element_size()
+        STATS["bytes"] += sum(t.numel() * t.element_size() for t in tensors.values())
+        STATS["bytes_raw"] += total * self._kv_cache.shape[1] * self._kv_cache.shape[3] * 2
         STATS["cpu_s"] += time.perf_counter() - t0
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str] | None, set[str] | None]:

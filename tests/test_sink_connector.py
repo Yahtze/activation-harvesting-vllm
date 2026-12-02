@@ -18,10 +18,10 @@ ROOT = Path(__file__).resolve().parent.parent
 MODEL = os.environ.get("MODEL", "meta-llama/Llama-3.2-1B")
 
 
-def run_worker(mode: str, out: Path):
+def run_worker(mode: str, out: Path, *extra: str):
     env = {**os.environ, "PYTHONPATH": f"{ROOT}:{os.environ.get('PYTHONPATH', '')}"}
     subprocess.run([sys.executable, str(ROOT / "tests" / "engine_worker.py"),
-                    "--mode", mode, "--model", MODEL, "--out", str(out)],
+                    "--mode", mode, "--model", MODEL, "--out", str(out), *extra],
                    check=True, env=env)
     return torch.load(out)
 
@@ -70,3 +70,15 @@ def test_other_sink_modes_run(mode, tmp_path):
     r = run_worker(mode, tmp_path / "r.pt")
     if mode != "noop":
         assert r["stats"]["tokens"] >= sum(len(p) for p in r["prompts"])
+
+
+@pytest.mark.parametrize("quant,group", [("fp8", 0), ("int8", 0), ("fp8", 128)])
+def test_quantized_capture_matches_bf16(quant, group, stock, tmp_path):
+    """In-connector fused quantization reconstructs the stock bf16 capture (cosine > 0.999)."""
+    r = run_worker("memory", tmp_path / "r.pt", "--quant", quant, "--quant-group", str(group))
+    assert r["prompts"] == stock["prompts"]
+    for i, (a, b) in enumerate(zip(r["hidden"], stock["hidden"])):
+        assert a.shape == b.shape, f"seq {i}"
+        for j in range(b.shape[1]):
+            cos = torch.nn.functional.cosine_similarity(a[:, j].float(), b[:, j].float(), dim=-1)
+            assert cos.mean() > 0.999 and cos.min() > 0.99, f"seq {i} layer {j}: cos mean {cos.mean()} min {cos.min()}"
