@@ -21,6 +21,8 @@ def main():
     ap.add_argument("--model", default="meta-llama/Llama-3.2-1B")
     ap.add_argument("--n-tokens", type=int, default=10_000_000)
     ap.add_argument("--max-tokens", type=int, default=None)
+    ap.add_argument("--start-seq", type=int, default=0, help="first sequence of the token cache")
+    ap.add_argument("--layers", default=None, help="comma-separated layer ids (default: 3 taps)")
     ap.add_argument("--seq-len", type=int, default=512)
     ap.add_argument("--max-batched-tokens", type=int, default=16384)
     ap.add_argument("--gpu-mem-util", type=float, default=0.5)
@@ -68,14 +70,20 @@ def main():
 
     tokens = load_tokens(args.model, args.seq_len, args.n_tokens)
     if args.max_tokens:
-        tokens = tokens[: args.max_tokens // args.seq_len]
+        tokens = tokens[args.start_seq : args.start_seq + args.max_tokens // args.seq_len]
+    elif args.start_seq:
+        tokens = tokens[args.start_seq :]
     n_seq = len(tokens)
     out = Path(args.out_dir).resolve()
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True, exist_ok=True)
 
     cfg = AutoConfig.from_pretrained(args.model)
-    layers = layer_ids(cfg.num_hidden_layers)
+    layers = (
+        [int(x) for x in args.layers.split(",")]
+        if args.layers
+        else layer_ids(cfg.num_hidden_layers)
+    )
     mon = Monitor()
     gpu = mon.gpu_info()
     llm = make_llm(

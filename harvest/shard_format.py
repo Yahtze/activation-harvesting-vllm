@@ -15,8 +15,6 @@ import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-import numpy as np
-
 MANIFEST = "manifest.json"
 FORMATS = ("bf16", "fp8", "int8")
 
@@ -59,12 +57,12 @@ class RowLayout:
     def row_bytes(self) -> int:
         return self.q_pad + self.s_bytes
 
-    def decode(self, rows: np.ndarray):
-        """rows: uint8 [n, row_bytes] -> (q [n, L, H], scales [n, L, ng] | None) torch tensors (views)."""
+    def decode(self, rows):
+        """rows: uint8 [n, row_bytes] (numpy or torch, CPU or CUDA) -> (q [n, L, H], scales [n, L, ng] | None) torch tensors (views)."""
         import torch
 
         n = rows.shape[0]
-        t = torch.from_numpy(rows)
+        t = rows if isinstance(rows, torch.Tensor) else torch.from_numpy(rows)
         q = t[:, : self.q_bytes]
         q = q.view(
             {"bf16": torch.bfloat16, "fp8": torch.float8_e4m3fn, "int8": torch.int8}[self.fmt]
