@@ -12,8 +12,12 @@ profile/analyze_overlap.py on the sqlite export.
 import argparse
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
 
 def main():
@@ -29,7 +33,9 @@ def main():
     ap.add_argument("--window", type=int, default=4096, help="requests per generate() call")
     ap.add_argument("--warmup-seqs", type=int, default=64)
     ap.add_argument("--quant", default="none", choices=["none", "fp8", "int8"])
-    ap.add_argument("--quant-group", type=int, default=0)
+    ap.add_argument(
+        "--quant-group", type=int, default=-1, help="-1 = format default (int8 128, fp8 0)"
+    )
     ap.add_argument("--num-shards", type=int, default=64)
     ap.add_argument("--shard-tokens", type=int, default=8192)
     ap.add_argument("--ring-slots", type=int, default=4)

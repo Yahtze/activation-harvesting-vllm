@@ -24,7 +24,8 @@ shard_seed (0), shard_fsync (true). A full ring blocks capture (back-pressure).
 `quant` (extra config, default "none"): "fp8" or "int8" replaces the bf16 gather
 with the fused gather+quantize kernel in harvest/quant.py, so D2H moves ~half
 the bytes. `quant_group` is elements per scale (0 = one scale per token/layer
-row). With quant on, CAPTURED holds `Quantized` slices (q + fp32 scales).
+row); unset defaults to 128 for int8 and 0 for fp8 (per-token int8 is outlier
+sensitive, cosine ~0.9987 on outlier-heavy data). With quant on, CAPTURED holds `Quantized` slices (q + fp32 scales).
 
 Load with kv_connector="SinkHiddenStatesConnector",
 kv_connector_module_path="harvest.sink_connector".
@@ -68,6 +69,7 @@ logger = init_logger(__name__)
 
 SINK_MODES = ("noop", "null", "d2h", "memory", "ring", "shard")
 RING_MODES = ("ring", "shard")
+INT8_DEFAULT_GROUP = 128
 
 # Populated in the worker process (use VLLM_ENABLE_V1_MULTIPROCESSING=0 to read).
 CAPTURED: dict[str, torch.Tensor | hq.Quantized] = {}
@@ -127,11 +129,14 @@ class SinkHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         if self.mode not in SINK_MODES:
             raise ValueError(f"sink_mode must be one of {SINK_MODES}, got {self.mode!r}")
         self.quant: str = self._kv_transfer_config.get_from_extra_config("quant", "none")
-        self.quant_group: int = int(
-            self._kv_transfer_config.get_from_extra_config("quant_group", 0)
-        )
         if self.quant not in ("none", *hq.FORMATS):
             raise ValueError(f"quant must be none/{'/'.join(hq.FORMATS)}, got {self.quant!r}")
+        qg = int(self._kv_transfer_config.get_from_extra_config("quant_group", -1))
+        # Unset (-1) picks the format default: int8 needs group scales to survive outlier
+        # columns, fp8 is fine per token. An explicit 0 still means per token.
+        self.quant_group: int = (
+            qg if qg >= 0 else (INT8_DEFAULT_GROUP if self.quant == "int8" else 0)
+        )
         ex = self._kv_transfer_config.get_from_extra_config
         self._ring_slots = int(ex("ring_slots", 4))
         self._ring_tokens = int(
