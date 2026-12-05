@@ -6,8 +6,17 @@ Reported: copy stream vs compute streams, destination memory kind (pinned?), how
 much of the D2H time ran concurrently with compute kernels, and a per-copy table.
 Copies that start after the last compute kernel (the final drain) are counted
 separately, since there is nothing left to overlap with.
-Verdict: PASS when D2H is on its own stream, to pinned memory, and >= --min-overlap
-(default 90%) of the non-trailing D2H time overlaps compute.
+Next-step delay: kernels are merged into bursts (one per engine step, gaps under
+--burst-gap-ms join), and for each copy the slack is the start of the next burst
+after the copy begins minus the copy's end. A copy that finishes at least
+--min-slack-ms before the next burst starts used idle time; a copy still running
+when the next burst starts ran concurrently. Either way it cannot have held the
+forward back. A copy that ends within [0, --min-slack-ms) of the next burst start is
+flagged "tight" (the burst may have been waiting on it).
+Verdict: PASS when D2H is on its own stream, to pinned memory, and no copy is tight.
+The share of D2H time overlapping compute kernels (target --min-overlap, 90%) is
+reported for information; capture that sits in the engine's per-step idle window
+scores low on it and is still free (decision 2026-12-05: gate on delay, not overlap).
 """
 
 import argparse
@@ -15,13 +24,24 @@ import bisect
 import sqlite3
 
 DTOH = 2  # CUPTI copyKind
-PINNED = 2  # CUPTI memory kind (1 pageable, 2 pinned, 3 device)
+PINNED = 1  # Nsight sqlite memory kind (ENUM_CUDA_MEM_KIND: 0 pageable, 1 pinned, 2 device)
 
 
 def merge(iv):
     out = []
     for s, e in sorted(iv):
         if out and s <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], e)
+        else:
+            out.append([s, e])
+    return out
+
+
+def merge_gap(iv, gap):
+    """Merge intervals separated by less than `gap` ns (kernel bursts = engine steps)."""
+    out = []
+    for s, e in sorted(iv):
+        if out and s - out[-1][1] < gap:
             out[-1][1] = max(out[-1][1], e)
         else:
             out.append([s, e])
@@ -44,6 +64,8 @@ def main():
     ap.add_argument("--min-mb", type=float, default=1.0)
     ap.add_argument("--min-overlap", type=float, default=0.90)
     ap.add_argument("--top", type=int, default=12)
+    ap.add_argument("--burst-gap-ms", type=float, default=1.0, help="gap that separates steps")
+    ap.add_argument("--min-slack-ms", type=float, default=0.5, help="slack below this is tight")
     args = ap.parse_args()
 
     c = sqlite3.connect(args.sqlite)
@@ -67,6 +89,10 @@ def main():
     starts = [m[0] for m in merged]
     last_compute = merged[-1][1]
 
+    bursts = merge_gap(compute, int(args.burst_gap_ms * 1e6))
+    burst_starts = [b[0] for b in bursts]
+    min_slack = int(args.min_slack_ms * 1e6)
+    slacks = []
     rows, tot_ns, ov_ns, tail_ns, tail_n, full = [], 0, 0, 0, 0, 0
     for s, e, _, nbytes, _ in copies:
         d = e - s
@@ -78,7 +104,11 @@ def main():
         tot_ns += d
         ov_ns += o
         full += o >= 0.95 * d
-        rows.append((s, d, o, nbytes))
+        nxt = bisect.bisect_right(burst_starts, s)
+        slack = burst_starts[nxt] - e if nxt < len(burst_starts) else None
+        if slack is not None:
+            slacks.append(slack)
+        rows.append((s, d, o, nbytes, slack))
 
     n = len(rows)
     total_bytes = sum(r[3] for r in rows)
@@ -104,15 +134,31 @@ def main():
         f"{full}/{n} copies >= 95% overlapped"
     )
     print(f"\nFirst {min(args.top, n)} Copies")
-    for s, d, o, nb in rows[: args.top]:
+    for s, d, o, nb, sl in rows[: args.top]:
+        sl_txt = "n/a" if sl is None else f"{sl / 1e6:8.2f} ms"
         print(
-            f"  t={(s - t0) / 1e6:9.2f} ms  {nb / 1e6:7.1f} MB  {d / 1e6:7.3f} ms  overlap {o / d:6.1%}"
+            f"  t={(s - t0) / 1e6:9.2f} ms  {nb / 1e6:7.1f} MB  {d / 1e6:7.3f} ms  "
+            f"overlap {o / d:6.1%}  slack to next step {sl_txt}"
         )
-    ok = frac >= args.min_overlap and pinned == len(copies) and not (copy_streams & cstreams)
+    tight = sum(1 for x in slacks if 0 <= x < min_slack)
+    concurrent = sum(1 for x in slacks if x < 0)
     print(
-        f"\nOverlap check: {'PASS' if ok else 'FAIL'} "
-        f"(own stream: {not (copy_streams & cstreams)}, pinned: {pinned == len(copies)}, "
-        f"overlap {frac:.1%} vs >= {args.min_overlap:.0%})"
+        f"\nNext-step delay: {len(slacks)} copies with a following step; "
+        f"{len(slacks) - tight - concurrent} finished >= {args.min_slack_ms:g} ms before it, "
+        f"{concurrent} ran into it (concurrent), {tight} tight"
+    )
+    if slacks:
+        srt = sorted(slacks)
+        print(
+            f"Slack to next step: min {srt[0] / 1e6:.2f} ms, median {srt[len(srt) // 2] / 1e6:.2f} ms, "
+            f"copy median {sorted(r[1] for r in rows)[n // 2] / 1e6:.2f} ms"
+        )
+    own, pin = not (copy_streams & cstreams), pinned == len(copies)
+    ok = own and pin and tight == 0
+    print(
+        f"\nDelay check: {'PASS' if ok else 'FAIL'} "
+        f"(own stream: {own}, pinned: {pin}, tight copies: {tight}; "
+        f"info: overlap {frac:.1%} vs target {args.min_overlap:.0%})"
     )
 
 
