@@ -7,6 +7,8 @@ Configs, each in its own subprocess for clean GPU memory:
   d2h    (B) + packed gather + D2H, discarded          (C2)
   null_fp8 / d2h_fp8 / d2h_int8   same with the fused quantize kernel (per-token scales)
   ring        gather + D2H into the pinned ring, consumer drops the data
+  stock       vLLM's ExampleHiddenStatesConnector (one safetensors file per request, 8 writer threads,
+              windows of 2048 requests); timed region includes waiting for files and fsync, deletion untimed
   shard / shard_fp8   ring + shuffled sharded writer to /tmp/harvest/shards_overhead; the timed
               region includes the final drain (partial-shard flush + fsync), files deleted per rep
 Gate: overhead of null/d2h vs noop (connector's own cost) must be < 3%.
@@ -16,6 +18,7 @@ Also reported: overhead vs plain (total cost of extraction).
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -34,15 +37,16 @@ QUANT_CFG = {
     "shard": ("shard", "none"),
     "shard_fp8": ("shard", "fp8"),
 }
-CONFIGS = ["plain", "noop", "null", "d2h", *QUANT_CFG]
+CONFIGS = ["plain", "noop", "null", "d2h", "stock", *QUANT_CFG]
 
 
 def worker(args):
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     import torch
-    from common import layer_ids, load_tokens
+    from common import fsync_path, layer_ids, load_tokens
     from transformers import AutoConfig
     from vllm import SamplingParams
+    from vllm_connector import wait_for_files
 
     from harvest import sink_connector
     from harvest.engine import make_llm
@@ -54,10 +58,16 @@ def worker(args):
     sp = SamplingParams(max_tokens=1)
     mode, quant = QUANT_CFG.get(args.config, (args.config, "none"))
     extra = {"shard_dir": "/tmp/harvest/shards_overhead"} if mode == "shard" else None
+    stock_dir = Path("/tmp/harvest/stock_overhead")
+    if mode == "stock":
+        shutil.rmtree(stock_dir, ignore_errors=True)
+        stock_dir.mkdir(parents=True)
+        extra = {"num_writer_threads": 8, "use_synchronization_lock": False}
     llm = make_llm(
         args.model,
         mode,
         layers,
+        stock_dir=str(stock_dir),
         quant=quant,
         extra=extra,
         max_model_len=args.seq_len + 1,
@@ -65,7 +75,22 @@ def worker(args):
         gpu_mem_util=args.gpu_mem_util,
     )
 
+    def stock_window(ps):
+        """One stock window: generate, flush, wait for every file and fsync it (timed); returns paths."""
+        outs = llm.generate(ps, sp, use_tqdm=False)
+        llm.generate(prompts[:1], sp, use_tqdm=False)  # lets the final capture step run
+        paths = [o.kv_transfer_params["hidden_states_path"] for o in outs]
+        wait_for_files(paths, min_bytes)
+        for p in paths:
+            fsync_path(p)
+        return paths
+
+    min_bytes = args.seq_len * len(layers) * AutoConfig.from_pretrained(args.model).hidden_size * 2
+    stock_bytes = 0
     llm.generate(prompts[:64], sp, use_tqdm=False)  # warmup
+    if mode == "stock":
+        for p in stock_window(prompts[:64]):
+            os.unlink(p)
     if mode in ("ring", "shard"):
         llm.generate(prompts[:1], sp, use_tqdm=False)
         sink_connector.sync_sink()
@@ -76,6 +101,18 @@ def worker(args):
     rates = []
     for _ in range(args.reps):
         t0 = time.perf_counter()
+        if mode == "stock":
+            excluded = 0.0
+            for lo in range(0, n_seq, 2048):
+                paths = stock_window(prompts[lo : lo + 2048])
+                stock_bytes += sum(os.path.getsize(p) for p in paths)
+                tc = time.perf_counter()
+                for p in paths:
+                    os.unlink(p)
+                excluded += time.perf_counter() - tc
+            torch.cuda.synchronize()
+            rates.append(n_seq * args.seq_len / (time.perf_counter() - t0 - excluded))
+            continue
         llm.generate(prompts, sp, use_tqdm=False)
         llm.generate(prompts[:1], sp, use_tqdm=False)  # lets the final capture step run
         torch.cuda.synchronize()
@@ -86,7 +123,14 @@ def worker(args):
             assert sink_connector.SINK is not None
             sink_connector.SINK.discard_files()  # untimed; bounds disk use
     Path(args.out).write_text(
-        json.dumps({"config": args.config, "rates": rates, "stats": sink_connector.sink_stats()})
+        json.dumps(
+            {
+                "config": args.config,
+                "rates": rates,
+                "stats": sink_connector.sink_stats(),
+                "bytes_written": stock_bytes,
+            }
+        )
     )
 
 

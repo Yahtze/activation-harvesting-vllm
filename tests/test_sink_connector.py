@@ -89,7 +89,7 @@ def test_other_sink_modes_run(mode, tmp_path):
         assert r["stats"]["tokens"] >= sum(len(p) for p in r["prompts"])
 
 
-@pytest.mark.parametrize("quant,group", [("fp8", 0), ("int8", 0), ("fp8", 128)])
+@pytest.mark.parametrize("quant,group", [("fp8", 0), ("int8", 0), ("fp8", 128), ("int8", 128), ("int8", -1)])
 def test_quantized_capture_matches_bf16(quant, group, stock, tmp_path):
     """In-connector fused quantization reconstructs the stock bf16 capture (cosine > 0.999)."""
     r = run_worker("memory", tmp_path / "r.pt", "--quant", quant, "--quant-group", str(group))

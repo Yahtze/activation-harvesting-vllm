@@ -61,7 +61,7 @@ def make_llm(
         kw["kv_transfer_config"] = KVTransferConfig(
             kv_connector="ExampleHiddenStatesConnector",
             kv_role="kv_producer",
-            kv_connector_extra_config={"shared_storage_path": stock_dir},
+            kv_connector_extra_config={"shared_storage_path": stock_dir, **(extra or {})},
         )
     else:
         kw["kv_transfer_config"] = KVTransferConfig(

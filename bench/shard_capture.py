@@ -13,6 +13,7 @@ import argparse
 import os
 import shutil
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -41,6 +42,14 @@ def main():
     ap.add_argument("--ring-slots", type=int, default=4)
     ap.add_argument("--scatter-threads", type=int, default=2)
     ap.add_argument("--flush-threads", type=int, default=2)
+    ap.add_argument(
+        "--spare-buffers", type=int, default=None, help="default max(2, 2*flush_threads)"
+    )
+    ap.add_argument(
+        "--gil-probe",
+        action="store_true",
+        help="run a 1 ms sleep loop thread during the timed region and report its wake-up lag",
+    )
     ap.add_argument("--out-dir", default="/tmp/harvest/shards")
     ap.add_argument("--fsync", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument(
@@ -55,6 +64,7 @@ def main():
     args = ap.parse_args()
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
 
+    import numpy as np
     import torch
     from common import (
         Monitor,
@@ -108,6 +118,7 @@ def main():
             "ring_slots": args.ring_slots,
             "scatter_threads": args.scatter_threads,
             "flush_threads": args.flush_threads,
+            **({"spare_buffers": args.spare_buffers} if args.spare_buffers is not None else {}),
             "shard_fsync": args.fsync,
         },
     )
@@ -128,6 +139,23 @@ def main():
     sink_connector.SINK.discard_files()
     base = {k: v for k, v in sink_connector.sink_stats().items() if not isinstance(v, dict)}
 
+    lags: list[float] = []
+    stop_probe = threading.Event()
+
+    def probe():  # wake-up lag of a 1 ms sleep: includes time spent waiting for the GIL
+        while not stop_probe.is_set():
+            t = time.perf_counter()
+            time.sleep(0.001)
+            lags.append(time.perf_counter() - t - 0.001)
+
+    probe_thread = threading.Thread(target=probe, daemon=True)
+    if args.gil_probe:
+        time.sleep(1.0)  # idle reference: engine and sink threads idle
+        probe_thread.start()
+        time.sleep(1.0)
+        idle_lags = lags[:]
+        lags.clear()
+
     mon.start()
     profiler_start(args.profile)
     t0 = time.perf_counter()
@@ -141,6 +169,20 @@ def main():
     wall = time.perf_counter() - t0
     profiler_stop(args.profile)
     mon.stop()
+    stop_probe.set()
+
+    def lag_summary(xs):
+        if not xs:
+            return None
+        a = np.sort(np.array(xs)) * 1e3
+        return {
+            "n": len(a),
+            "mean_ms": float(a.mean()),
+            "p50_ms": float(a[len(a) // 2]),
+            "p99_ms": float(a[int(len(a) * 0.99)]),
+            "max_ms": float(a[-1]),
+            "over_5ms": int((a > 5).sum()),
+        }
 
     st = sink_connector.sink_stats()
     sink_stats, ring_stats = st["sink"], st["ring"]
@@ -171,6 +213,9 @@ def main():
         "ring": ring_stats,
         "sink": sink_stats,
         "capture_cpu_s": st["cpu_s"] - base["cpu_s"],
+        "gil_probe": (
+            {"idle": lag_summary(idle_lags), "timed": lag_summary(lags)} if args.gil_probe else None
+        ),
         **mon.summary(),
         **gpu,
         **env_info(),

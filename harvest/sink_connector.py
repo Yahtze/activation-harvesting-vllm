@@ -19,7 +19,7 @@ tensor on a side CUDA stream, optionally copied D2H, then dropped.
           `shard_dir` (harvest/shard_sink.py); call close_sink() to flush and write the manifest
 ring/shard extras: ring_slots (4), ring_tokens (max(max_num_batched_tokens, max_model_len)),
 shard_dir, num_shards (64), shard_tokens (8192), scatter_threads (2), flush_threads (2),
-shard_seed (0), shard_fsync (true). A full ring blocks capture (back-pressure).
+spare_buffers (default max(2, 2*flush_threads)), shard_seed (0), shard_fsync (true). A full ring blocks capture (back-pressure).
 
 `quant` (extra config, default "none"): "fp8" or "int8" replaces the bf16 gather
 with the fused gather+quantize kernel in harvest/quant.py, so D2H moves ~half
@@ -154,6 +154,9 @@ class SinkHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
             shard_rows=int(ex("shard_tokens", 8192)),
             scatter_threads=int(ex("scatter_threads", 2)),
             flush_threads=int(ex("flush_threads", 2)),
+            spare_buffers=(
+                int(ex("spare_buffers", -1)) if int(ex("spare_buffers", -1)) >= 0 else None
+            ),
             seed=int(ex("shard_seed", 0)),
             fsync=bool(ex("shard_fsync", True)),
         )
