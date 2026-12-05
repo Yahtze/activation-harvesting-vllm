@@ -217,3 +217,12 @@ def test_null_sink_releases():
         sink.submit(lambda: None, id_rows(0, 4), None, lambda i=i: done.append(i))
     sink.close()
     assert sorted(done) == list(range(5)) and sink.stats["rows"] == 20
+
+
+def test_close_is_idempotent_and_never_hangs():
+    # The connector closes the sink on engine shutdown (twice) and again at exit.
+    sink = NullSink(LAYOUT)
+    t = threading.Thread(target=lambda: [sink.close() for _ in range(3)], daemon=True)
+    t.start()
+    t.join(timeout=10)
+    assert not t.is_alive(), "repeated close() hung"

@@ -35,6 +35,7 @@ def run_worker(mode: str, out: Path, *extra: str):
         ],
         check=True,
         env=env,
+        timeout=int(os.environ.get("WORKER_TIMEOUT_S", "420")),  # a hung engine fails, not blocks
     )
     return torch.load(out)
 

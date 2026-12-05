@@ -41,7 +41,13 @@ def test_kernel_matches_reference(fmt, hidden, group):
     ref = hq.quantize_reference(ref_in, fmt, group)
     assert torch.allclose(got.scales, ref.scales, rtol=1e-6)
     match = (got.q.view(torch.uint8) == ref.q.view(torch.uint8)).float().mean()
-    assert match > 0.999, match  # only rounding ties may differ
+    # fp8 has 3 mantissa bits, so rounding boundaries are dense: a tiny difference in the fp32
+    # divide flips about 0.3% of codes (measured on an RTX 6000 Ada). int8 differs far less.
+    assert match > (0.99 if fmt == "fp8" else 0.999), match
+    # Any mismatch must be the adjacent code: within one step of the reference value.
+    diff = (got.q.float() - ref.q.float()).abs()
+    one_step = ref.q.float().abs().clamp_min(2**-6) * 2**-3 * 1.01 if fmt == "fp8" else 1.0
+    assert (diff <= one_step).all()
     assert cosine(hq.dequantize(got.q, got.scales), ref_in).min() > 0.999
     packed = hq.quantize(ref_in.contiguous(), fmt, group)
     assert torch.equal(packed.q.view(torch.uint8), got.q.view(torch.uint8))

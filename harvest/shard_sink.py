@@ -73,6 +73,7 @@ class _Workers:
     def __init__(self, name: str, n: int, fn: Callable, on_skip: Callable | None = None):
         self.q: queue.Queue = queue.Queue()
         self.err: BaseException | None = None
+        self._stopped = False
         self._fn = fn
         self._on_skip = on_skip  # releases resources of items dropped after a failure
         self.threads = [
@@ -101,6 +102,9 @@ class _Workers:
             raise RuntimeError("sink worker failed") from self.err
 
     def stop(self):
+        if self._stopped:  # close() runs several times (engine shutdown twice, then atexit)
+            return
+        self._stopped = True
         for _ in self.threads:
             self.q.put(None)
         for t in self.threads:
