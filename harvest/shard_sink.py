@@ -19,6 +19,8 @@ and file writes release the GIL.
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import os
 import queue
 import threading
@@ -53,6 +55,17 @@ class _Range:
                 _nvtx.range_pop()
             except Exception:
                 pass
+
+
+ALIGN = 4096  # O_DIRECT buffer address, length and file offset alignment
+
+
+def aligned_empty(shape, align: int = ALIGN) -> np.ndarray:
+    """uint8 array whose data pointer is `align`-byte aligned (O_DIRECT needs it)."""
+    n = int(np.prod(shape))
+    raw = np.empty(n + align, dtype=np.uint8)
+    off = (-raw.ctypes.data) % align
+    return raw[off : off + n].reshape(shape)
 
 
 class _Shard:
@@ -158,19 +171,21 @@ class ShardSink:
         fsync: bool = True,
         prefault: bool = True,
         stagger: bool = True,
+        direct: bool = False,
     ):
         self.dir = Path(out_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.layout = layout
         self.K, self.C = num_shards, shard_rows
         self.fsync = fsync
+        self.direct = direct  # O_DIRECT writes for the 4 KB-aligned prefix of each file
         self.seed = seed
         ss = np.random.SeedSequence(seed)
         kids = ss.spawn(num_shards + scatter_threads)
         n_spare = spare_buffers if spare_buffers is not None else max(2, 2 * flush_threads)
 
         def alloc():
-            b = np.empty((self.C, layout.row_bytes), dtype=np.uint8)
+            b = aligned_empty((self.C, layout.row_bytes))
             if prefault:
                 b.fill(0)  # touch pages now so first-write faults are not on the hot path
             return b
@@ -308,17 +323,34 @@ class ShardSink:
 
     def _write_file(self, name, buf, n):
         with _Range("shard_flush"):
-            fd = os.open(self.dir / name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            mv = memoryview(buf[:n]).cast("B")
+            path = self.dir / name
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            fd = -1
+            if self.direct and buf.ctypes.data % ALIGN == 0:
+                try:
+                    fd = os.open(path, flags | os.O_DIRECT, 0o644)
+                except OSError as e:  # filesystem without O_DIRECT (tmpfs): buffered fallback
+                    if e.errno != errno.EINVAL:
+                        raise
+            direct = fd >= 0
+            if not direct:
+                fd = os.open(path, flags, 0o644)
             try:
-                mv = memoryview(buf[:n]).cast("B")
                 off = 0
+                if direct:
+                    head = len(mv) // ALIGN * ALIGN
+                    while off < head:
+                        off += os.write(fd, mv[off:head])
+                    if off < len(mv):  # unaligned tail goes through the page cache
+                        fl = fcntl.fcntl(fd, fcntl.F_GETFL)
+                        fcntl.fcntl(fd, fcntl.F_SETFL, fl & ~os.O_DIRECT)
                 while off < len(mv):
                     off += os.write(fd, mv[off:])
                 if self.fsync:
                     os.fsync(fd)
-                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED) if hasattr(
-                        os, "posix_fadvise"
-                    ) else None
+                    if hasattr(os, "posix_fadvise"):
+                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
             finally:
                 os.close(fd)
 
@@ -336,7 +368,8 @@ class ShardSink:
             with sh.lock:
                 if sh.fill:
                     used = np.sort(sh.perm[: sh.fill])  # sorted positions = a uniform random order
-                    part = sh.buf[used]
+                    part = aligned_empty((used.size, self.layout.row_bytes))
+                    np.take(sh.buf, used, axis=0, out=part)
                     sh.fill = 0
                     sh.cap = self.C
                     sh.perm = sh.rng.permutation(self.C).astype(np.int64)

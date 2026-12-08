@@ -52,6 +52,7 @@ def main():
     )
     ap.add_argument("--out-dir", default="/tmp/harvest/shards")
     ap.add_argument("--fsync", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--direct", action="store_true", help="O_DIRECT shard writes")
     ap.add_argument(
         "--keep", action="store_true", help="keep the shards (needed for read_shards.py)"
     )
@@ -120,6 +121,7 @@ def main():
             "flush_threads": args.flush_threads,
             **({"spare_buffers": args.spare_buffers} if args.spare_buffers is not None else {}),
             "shard_fsync": args.fsync,
+            "shard_direct": args.direct,
         },
     )
     sp = SamplingParams(max_tokens=1)
@@ -202,6 +204,7 @@ def main():
         "shard_tokens": args.shard_tokens,
         "ring_slots": args.ring_slots,
         "fsync": args.fsync,
+        "direct": args.direct,
         "wall_s": wall,
         "generate_s": t_gen,
         "drain_s": wall - t_gen,

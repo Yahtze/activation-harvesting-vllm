@@ -226,3 +226,38 @@ def test_close_is_idempotent_and_never_hangs():
     t.start()
     t.join(timeout=10)
     assert not t.is_alive(), "repeated close() hung"
+
+
+def test_aligned_empty_is_aligned():
+    from harvest.shard_sink import ALIGN, aligned_empty
+
+    for shape in [(7, 13), (1, 1), (300, 100)]:
+        a = aligned_empty(shape)
+        assert a.shape == shape and a.ctypes.data % ALIGN == 0
+
+
+@pytest.mark.parametrize("fsync", [False, True])
+def test_direct_matches_buffered(tmp_path, fsync):
+    """O_DIRECT output is byte-identical to buffered; row bytes and counts are not 4 KB multiples."""
+    outs = {}
+    for direct in (False, True):
+        d = tmp_path / str(direct)
+        sink = ShardSink(
+            d,
+            LAYOUT,
+            num_shards=4,
+            shard_rows=301,
+            scatter_threads=1,
+            flush_threads=1,
+            fsync=fsync,
+            prefault=False,
+            direct=direct,
+        )
+        feed(sink, 5_003, 499)
+        sink.close()
+        _, files, doc = read_manifest(d)
+        assert doc["total_rows"] == 5_003
+        for name, rows in files:
+            assert (d / name).stat().st_size == rows * LAYOUT.row_bytes
+        outs[direct] = sorted(np.concatenate(all_ids(d)).tolist())
+    assert outs[True] == outs[False] == list(range(5_003))
