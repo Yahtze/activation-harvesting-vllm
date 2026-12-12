@@ -80,6 +80,7 @@ def test_loss_recovered_is_one_for_identity_sae_on_tiny_model():
         num_attention_heads=2,
         num_key_value_heads=2,
     )
+    torch.manual_seed(0)  # some random inits score lower CE with the layer zeroed
     model = Qwen2ForCausalLM(cfg).eval()
     model.model.embed_tokens.weight.data *= 20  # make the residual matter so CE_zero >> CE_clean
     # identity-like SAE: huge decoder-free pass-through via W_dec = I, W_enc = I on a shifted input

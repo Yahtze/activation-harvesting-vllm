@@ -5,7 +5,7 @@ Benchmarks 10M FineWeb tokens through a 1B–3B model, extracting 3 residual-str
 ## Run On A CUDA Box
 
 ```bash
-uv sync
+uv sync --group pod      # GPU box; --group local for CPU-only smoke tests
 export HF_TOKEN=...                       # Llama is gated
 M=meta-llama/Llama-3.2-1B                 # or Llama-3.2-3B
 

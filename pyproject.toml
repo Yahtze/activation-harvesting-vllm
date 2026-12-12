@@ -2,7 +2,16 @@
 name = "activation-harvesting-baseline"
 version = "0.1.0"
 requires-python = ">=3.10,<3.14"
-dependencies = [
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+    "ty>=1.0.0",
+]
+# GPU pod: full stack. `uv sync --group pod`
+pod = [
     "vllm>=0.17; sys_platform == 'linux'",
     "torch",
     "transformers",
@@ -12,16 +21,30 @@ dependencies = [
     "psutil",
     "nvidia-ml-py",
 ]
+# CPU-only smoke tests (no vLLM, no CUDA). `uv sync --group local`
+local = [
+    "torch==2.14.*",
+    "transformers",
+    "safetensors",
+    "numpy",
+    "psutil",
+]
 
 [tool.uv]
 package = false
+default-groups = ["dev"]
+conflicts = [[{ group = "local" }, { group = "pod" }]]
 
-[dependency-groups]
-dev = [
-    "pytest>=9.2.0",
-    "ruff>=0.17.6",
-    "ty>=1.0.0",
-]
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", group = "local" }]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
 
 [tool.ruff]
 line-length = 100
