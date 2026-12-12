@@ -10,6 +10,11 @@ Configs, each in its own subprocess for clean GPU memory:
   stock       vLLM's ExampleHiddenStatesConnector (one safetensors file per request, 8 writer threads,
               windows of 2048 requests); timed region includes waiting for files and fsync, deletion untimed
   stock_pfsync  stock, but each window's files are fsynced by 8 threads instead of one at a time
+  stock_overlap  stock in one generate() call; a background thread fsyncs (8 threads) and deletes
+              files while generation continues, all inside the timed region (needs --rolling-delete)
+--rolling-delete: shard configs delete each file (already fsynced by the sink) from a background
+              thread during the timed region, so a rep does not have to fit on disk. stock_overlap
+              deletes the same way. stock / stock_pfsync keep their untimed per-window deletion.
   shard / shard_fp8   ring + shuffled sharded writer to /tmp/harvest/shards_overhead; the timed
               region includes the final drain (partial-shard flush + fsync), files deleted per rep
   shard_buffered      shard with O_DIRECT off
@@ -26,6 +31,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -57,8 +63,104 @@ SHARD_EXTRA = {
     "shard_fp8_bgsync": {"shard_fsync_mode": "background"},
 }
 # stock configs -> number of fsync threads
-STOCK_FSYNC_THREADS = {"stock": 1, "stock_pfsync": 8}
+STOCK_FSYNC_THREADS = {"stock": 1, "stock_pfsync": 8, "stock_overlap": 8}
 CONFIGS = ["plain", "noop", "null", "d2h", *STOCK_FSYNC_THREADS, *QUANT_CFG]
+
+
+def log_rep(config, rep, reps, rate, drain):
+    free = shutil.disk_usage("/tmp").free / 1e9
+    tail = "" if drain is None else f" drain {drain:.2f}s"
+    print(
+        f"{time.strftime('%T')} REP [{config}] {rep + 1}/{reps} {rate:,.0f} tok/s{tail} "
+        f"disk_free {free:.0f} GB",
+        flush=True,
+    )
+
+
+def safetensors_size(path) -> int | None:
+    """File size if the safetensors file is completely written, else None."""
+    with open(path, "rb") as f:
+        head = f.read(8)
+        if len(head) < 8:
+            return None
+        n = int.from_bytes(head, "little")
+        raw = f.read(n)
+        if len(raw) < n:
+            return None
+        end = max(v["data_offsets"][1] for k, v in json.loads(raw).items() if k != "__metadata__")
+        size = os.fstat(f.fileno()).st_size
+    return size if size == 8 + n + end else None
+
+
+class Reaper:
+    """Background thread that calls `poll` (which retires finished files) until stopped."""
+
+    def __init__(self, poll):
+        self.stats = {"files": 0, "bytes": 0, "unlink_s": 0.0}
+        self.err: BaseException | None = None
+        self.retired: set[str] = set()  # names of files already deleted
+        self._poll = poll
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._loop, daemon=True)
+        self._t.start()
+
+    def unlink(self, path):
+        size = os.path.getsize(path)
+        t0 = time.perf_counter()
+        os.unlink(path)
+        self.retired.add(os.path.basename(path))
+        self.stats["unlink_s"] += time.perf_counter() - t0
+        self.stats["files"] += 1
+        self.stats["bytes"] += size
+
+    def _loop(self):
+        try:
+            while not self._stop.wait(0.05):
+                self._poll(self)
+            self._poll(self)  # whatever finished before stop()
+        except BaseException as e:  # noqa: BLE001
+            self.err = e
+
+    def stop(self):
+        self._stop.set()
+        self._t.join()
+        if self.err is not None:
+            raise RuntimeError("reaper failed") from self.err
+
+
+def sink_poll(sink):
+    """The sink lists a file only after it is written and fsynced."""
+
+    def poll(reaper):
+        with sink._files_lock:
+            done, sink._files[:] = list(sink._files), []
+        for name, _ in done:
+            reaper.unlink(sink.dir / name)
+
+    return poll
+
+
+def stock_poll(out_dir, pool):
+    def poll(reaper):
+        done = [
+            e.path
+            for e in os.scandir(out_dir)
+            # safetensors writes to a .tmp* name and renames it, so only final names count
+            if e.name.endswith(".safetensors") and safetensors_size(e.path) is not None
+        ]
+        list(pool.map(fsync_file, done))
+        for path in done:
+            reaper.unlink(path)
+
+    return poll
+
+
+def fsync_file(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def worker(args):
@@ -84,6 +186,9 @@ def worker(args):
     fsync_threads = STOCK_FSYNC_THREADS.get(args.config, 1)
     if args.config in STOCK_FSYNC_THREADS:
         mode = "stock"
+    if args.config == "stock_overlap" and not args.rolling_delete:
+        raise SystemExit("stock_overlap needs --rolling-delete")
+    deletes: list[dict] = []  # per rep: files/bytes removed by the reaper and time spent in unlink
     stock_dir = Path("/tmp/harvest/stock_overhead")
     if mode == "stock":
         shutil.rmtree(stock_dir, ignore_errors=True)
@@ -131,8 +236,31 @@ def worker(args):
     torch.cuda.synchronize()
     rates = []
     drains = []  # ring/shard: seconds of each rep spent in the final drain
-    for _ in range(args.reps):
+    for rep in range(args.reps):
+        reaper = None
+        if args.config == "stock_overlap":
+            for f in stock_dir.iterdir():  # warmup and flush-request strays, untimed
+                f.unlink()
         t0 = time.perf_counter()
+        if args.config == "stock_overlap":
+            reaper = Reaper(stock_poll(stock_dir, fsync_pool))
+            outs = llm.generate(prompts, sp, use_tqdm=False)
+            llm.generate(prompts[:1], sp, use_tqdm=False)  # lets the final capture step run
+            td = time.perf_counter()
+            pending = [os.path.basename(o.kv_transfer_params["hidden_states_path"]) for o in outs]
+            while pending and reaper.err is None:
+                pending = [f for f in pending if f not in reaper.retired]
+                if time.perf_counter() - td > 300:
+                    raise RuntimeError(f"{len(pending)} stock files still pending after 300s")
+                time.sleep(0.01)
+            reaper.stop()
+            drains.append(time.perf_counter() - td)
+            torch.cuda.synchronize()
+            rates.append(n_seq * args.seq_len / (time.perf_counter() - t0))
+            stock_bytes += reaper.stats["bytes"]
+            deletes.append(reaper.stats)
+            log_rep(args.config, rep, args.reps, rates[-1], drains[-1])
+            continue
         if mode == "stock":
             excluded = 0.0
             for lo in range(0, n_seq, 2048):
@@ -144,15 +272,23 @@ def worker(args):
                 excluded += time.perf_counter() - tc
             torch.cuda.synchronize()
             rates.append(n_seq * args.seq_len / (time.perf_counter() - t0 - excluded))
+            log_rep(args.config, rep, args.reps, rates[-1], None)
             continue
+        if mode == "shard" and args.rolling_delete:
+            reaper = Reaper(sink_poll(sink_connector.SINK))
         llm.generate(prompts, sp, use_tqdm=False)
         llm.generate(prompts[:1], sp, use_tqdm=False)  # lets the final capture step run
         torch.cuda.synchronize()
         if mode in ("ring", "shard"):
             td = time.perf_counter()
             sink_connector.sync_sink()  # end-to-end: includes scatter/flush drain
+        if reaper is not None:
+            reaper.stop()  # deletes the final partial shards, still timed
+            deletes.append(reaper.stats)
+        if mode in ("ring", "shard"):
             drains.append(time.perf_counter() - td)
         rates.append(n_seq * args.seq_len / (time.perf_counter() - t0))
+        log_rep(args.config, rep, args.reps, rates[-1], drains[-1] if drains else None)
         if mode == "shard":
             assert sink_connector.SINK is not None
             sink_connector.SINK.discard_files()  # untimed; bounds disk use
@@ -164,6 +300,7 @@ def worker(args):
                 "drains": drains,
                 "stats": sink_connector.sink_stats(),
                 "bytes_written": stock_bytes,
+                "deletes": deletes,
             }
         )
     )
@@ -179,6 +316,7 @@ def main():
     ap.add_argument("--gpu-mem-util", type=float, default=0.4)
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--config", choices=CONFIGS)
+    ap.add_argument("--rolling-delete", action="store_true")
     ap.add_argument("--only", help="comma-separated subset of configs to run (e.g. noop,d2h)")
     ap.add_argument("--out")
     ap.add_argument("--run", default="adhoc", help="results label: writes to results/<run>/")
