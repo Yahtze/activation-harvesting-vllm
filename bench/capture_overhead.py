@@ -9,8 +9,13 @@ Configs, each in its own subprocess for clean GPU memory:
   ring        gather + D2H into the pinned ring, consumer drops the data
   stock       vLLM's ExampleHiddenStatesConnector (one safetensors file per request, 8 writer threads,
               windows of 2048 requests); timed region includes waiting for files and fsync, deletion untimed
+  stock_pfsync  stock, but each window's files are fsynced by 8 threads instead of one at a time
   shard / shard_fp8   ring + shuffled sharded writer to /tmp/harvest/shards_overhead; the timed
               region includes the final drain (partial-shard flush + fsync), files deleted per rep
+  shard_buffered      shard with O_DIRECT off
+  shard_bgsync / shard_defsync   fsync on separate threads / all at the final drain
+  shard_threads       4 flush threads, 16 spare buffers
+  shard_fp8_bgsync    shard_fp8 with background fsync
 Gate: overhead of null/d2h vs noop (connector's own cost) must be < 3%.
 Also reported: overhead vs plain (total cost of extraction).
 """
@@ -22,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -36,8 +42,23 @@ QUANT_CFG = {
     "ring": ("ring", "none"),
     "shard": ("shard", "none"),
     "shard_fp8": ("shard", "fp8"),
+    "shard_buffered": ("shard", "none"),
+    "shard_bgsync": ("shard", "none"),
+    "shard_defsync": ("shard", "none"),
+    "shard_threads": ("shard", "none"),
+    "shard_fp8_bgsync": ("shard", "fp8"),
 }
-CONFIGS = ["plain", "noop", "null", "d2h", "stock", *QUANT_CFG]
+# extra connector config on top of the shard defaults
+SHARD_EXTRA = {
+    "shard_buffered": {"shard_direct": False},
+    "shard_bgsync": {"shard_fsync_mode": "background"},
+    "shard_defsync": {"shard_fsync_mode": "deferred"},
+    "shard_threads": {"flush_threads": 4, "spare_buffers": 16},
+    "shard_fp8_bgsync": {"shard_fsync_mode": "background"},
+}
+# stock configs -> number of fsync threads
+STOCK_FSYNC_THREADS = {"stock": 1, "stock_pfsync": 8}
+CONFIGS = ["plain", "noop", "null", "d2h", *STOCK_FSYNC_THREADS, *QUANT_CFG]
 
 
 def worker(args):
@@ -57,7 +78,12 @@ def worker(args):
     prompts = [{"prompt_token_ids": tokens[i].tolist()} for i in range(n_seq)]
     sp = SamplingParams(max_tokens=1)
     mode, quant = QUANT_CFG.get(args.config, (args.config, "none"))
-    extra = {"shard_dir": "/tmp/harvest/shards_overhead"} if mode == "shard" else None
+    extra = None
+    if mode == "shard":
+        extra = {"shard_dir": "/tmp/harvest/shards_overhead", **SHARD_EXTRA.get(args.config, {})}
+    fsync_threads = STOCK_FSYNC_THREADS.get(args.config, 1)
+    if args.config in STOCK_FSYNC_THREADS:
+        mode = "stock"
     stock_dir = Path("/tmp/harvest/stock_overhead")
     if mode == "stock":
         shutil.rmtree(stock_dir, ignore_errors=True)
@@ -81,9 +107,14 @@ def worker(args):
         llm.generate(prompts[:1], sp, use_tqdm=False)  # lets the final capture step run
         paths = [o.kv_transfer_params["hidden_states_path"] for o in outs]
         wait_for_files(paths, min_bytes)
-        for p in paths:
-            fsync_path(p)
+        if fsync_threads == 1:
+            for p in paths:
+                fsync_path(p)
+        else:
+            list(fsync_pool.map(fsync_path, paths))
         return paths
+
+    fsync_pool = ThreadPoolExecutor(fsync_threads)
 
     min_bytes = args.seq_len * len(layers) * AutoConfig.from_pretrained(args.model).hidden_size * 2
     stock_bytes = 0
@@ -99,6 +130,7 @@ def worker(args):
             sink_connector.SINK.discard_files()
     torch.cuda.synchronize()
     rates = []
+    drains = []  # ring/shard: seconds of each rep spent in the final drain
     for _ in range(args.reps):
         t0 = time.perf_counter()
         if mode == "stock":
@@ -117,7 +149,9 @@ def worker(args):
         llm.generate(prompts[:1], sp, use_tqdm=False)  # lets the final capture step run
         torch.cuda.synchronize()
         if mode in ("ring", "shard"):
+            td = time.perf_counter()
             sink_connector.sync_sink()  # end-to-end: includes scatter/flush drain
+            drains.append(time.perf_counter() - td)
         rates.append(n_seq * args.seq_len / (time.perf_counter() - t0))
         if mode == "shard":
             assert sink_connector.SINK is not None
@@ -127,6 +161,7 @@ def worker(args):
             {
                 "config": args.config,
                 "rates": rates,
+                "drains": drains,
                 "stats": sink_connector.sink_stats(),
                 "bytes_written": stock_bytes,
             }

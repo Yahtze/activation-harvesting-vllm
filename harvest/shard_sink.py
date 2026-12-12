@@ -26,6 +26,7 @@ import queue
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -78,6 +79,16 @@ class _Shard:
         self.rng = rng
         self.perm = rng.permutation(cap).astype(np.int64)
         self.lock = threading.Lock()
+
+
+FSYNC_MODES = ("inline", "background", "deferred")
+
+
+def _sync_fd(fd: int) -> None:
+    """fsync, then drop the file's pages from the cache."""
+    os.fsync(fd)
+    if hasattr(os, "posix_fadvise"):
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
 
 
 class _Workers:
@@ -171,13 +182,22 @@ class ShardSink:
         fsync: bool = True,
         prefault: bool = True,
         stagger: bool = True,
-        direct: bool = False,
+        direct: bool = True,
+        fsync_mode: str = "inline",
     ):
+        if fsync_mode not in FSYNC_MODES:
+            raise ValueError(f"fsync_mode must be one of {FSYNC_MODES}, got {fsync_mode!r}")
         self.dir = Path(out_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.layout = layout
         self.K, self.C = num_shards, shard_rows
         self.fsync = fsync
+        # When fsync happens: "inline" in the flush thread before its buffer is reused;
+        # "background" on separate threads; "deferred" all at once in checkpoint(). The last two
+        # leave a longer window in which a crash can lose written files. All are durable once
+        # checkpoint() returns.
+        self.fsync_mode = fsync_mode
+        self._unsynced: list[Path] = []
         self.direct = direct  # O_DIRECT writes for the 4 KB-aligned prefix of each file
         self.seed = seed
         ss = np.random.SeedSequence(seed)
@@ -219,6 +239,11 @@ class ShardSink:
             "scatter_s": 0.0,
             "write_s": 0.0,
             "spare_wait_s": 0.0,
+            # checkpoint() phases: scatter backlog, partial-shard copy, writes, late fsyncs
+            "ckpt_scatter_s": 0.0,
+            "ckpt_partial_s": 0.0,
+            "ckpt_flush_s": 0.0,
+            "ckpt_sync_s": 0.0,
         }
         self._stats_lock = threading.Lock()
         self._scatter = _Workers(
@@ -229,6 +254,11 @@ class ShardSink:
             flush_threads,
             self._write_shard,
             on_skip=lambda item: item[2] and self._spares.put(item[0]),
+        )
+        self._sync = (
+            _Workers("shard-fsync", flush_threads, self._sync_file)
+            if fsync and fsync_mode == "background"
+            else None
         )
         self._closed = False
 
@@ -247,6 +277,8 @@ class ShardSink:
         """
         self._scatter.check()
         self._flush.check()
+        if self._sync is not None:
+            self._sync.check()
         self._scatter.q.put((wait, q, s, done))
 
     def _run_batch(self, item):
@@ -347,12 +379,22 @@ class ShardSink:
                         fcntl.fcntl(fd, fcntl.F_SETFL, fl & ~os.O_DIRECT)
                 while off < len(mv):
                     off += os.write(fd, mv[off:])
-                if self.fsync:
-                    os.fsync(fd)
-                    if hasattr(os, "posix_fadvise"):
-                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                if self.fsync and self.fsync_mode == "inline":
+                    _sync_fd(fd)
             finally:
                 os.close(fd)
+            if self._sync is not None:
+                self._sync.q.put(path)
+            elif self.fsync and self.fsync_mode == "deferred":
+                with self._files_lock:
+                    self._unsynced.append(path)
+
+    def _sync_file(self, path: Path):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            _sync_fd(fd)
+        finally:
+            os.close(fd)
 
     # ----------------------------------------------------------- lifecycle
     def drain(self) -> None:
@@ -360,22 +402,47 @@ class ShardSink:
         self._scatter.q.join()
         self._scatter.check()
 
+    def _take_partial(self, sh) -> np.ndarray | None:
+        """Copy out a partly filled shard's rows (in random order) and reset the shard."""
+        with sh.lock:
+            if not sh.fill:
+                return None
+            used = np.sort(sh.perm[: sh.fill])  # sorted positions = a uniform random order
+            part = aligned_empty((used.size, self.layout.row_bytes))
+            # mode="clip": the default "raise" buffers `out` in a temporary, several times slower
+            np.take(sh.buf, used, axis=0, out=part, mode="clip")
+            sh.fill = 0
+            sh.cap = self.C
+            sh.perm = sh.rng.permutation(self.C).astype(np.int64)
+            return part
+
     def checkpoint(self) -> None:
         """Scatter everything submitted, flush partial shards (rows in random order), wait for
         writes and write the manifest. The sink stays usable."""
+        t0 = time.perf_counter()
         self.drain()
-        for sh in self.shards:
-            with sh.lock:
-                if sh.fill:
-                    used = np.sort(sh.perm[: sh.fill])  # sorted positions = a uniform random order
-                    part = aligned_empty((used.size, self.layout.row_bytes))
-                    np.take(sh.buf, used, axis=0, out=part)
-                    sh.fill = 0
-                    sh.cap = self.C
-                    sh.perm = sh.rng.permutation(self.C).astype(np.int64)
+        t1 = time.perf_counter()
+        with ThreadPoolExecutor(8) as pool:  # copying ~K/2 full shards serially is slow
+            for part in pool.map(self._take_partial, self.shards):
+                if part is not None:
                     self._flush.q.put((part, part.shape[0], False))
+        t2 = time.perf_counter()
         self._flush.q.join()
         self._flush.check()
+        t3 = time.perf_counter()
+        if self._sync is not None:
+            self._sync.q.join()
+            self._sync.check()
+        if self._unsynced:
+            with ThreadPoolExecutor(8) as pool:
+                list(pool.map(self._sync_file, self._unsynced))
+            self._unsynced.clear()
+        t4 = time.perf_counter()
+        with self._stats_lock:
+            self.stats["ckpt_scatter_s"] += t1 - t0
+            self.stats["ckpt_partial_s"] += t2 - t1
+            self.stats["ckpt_flush_s"] += t3 - t2
+            self.stats["ckpt_sync_s"] += t4 - t3
         write_manifest(
             self.dir,
             self.layout,
@@ -399,4 +466,6 @@ class ShardSink:
         self.checkpoint()
         self._scatter.stop()
         self._flush.stop()
+        if self._sync is not None:
+            self._sync.stop()
         self._closed = True

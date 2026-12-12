@@ -1,5 +1,6 @@
 """CPU-only tests for the ring, sharded sink and reader (no CUDA, no vLLM)."""
 
+import os
 import threading
 import time
 
@@ -261,3 +262,22 @@ def test_direct_matches_buffered(tmp_path, fsync):
             assert (d / name).stat().st_size == rows * LAYOUT.row_bytes
         outs[direct] = sorted(np.concatenate(all_ids(d)).tolist())
     assert outs[True] == outs[False] == list(range(5_003))
+
+
+@pytest.mark.parametrize("mode", ["inline", "background", "deferred"])
+def test_fsync_modes_sync_every_file(tmp_path, monkeypatch, mode):
+    synced = []
+    real = os.fsync
+
+    def spy(fd):
+        synced.append(os.readlink(f"/proc/self/fd/{fd}"))
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", spy)
+    lay = RowLayout(1, 16, "bf16", 0)
+    sink = ShardSink(tmp_path, lay, num_shards=2, shard_rows=64, prefault=False, fsync_mode=mode)
+    q = np.zeros((300, lay.q_bytes), dtype=np.uint8)
+    sink.submit(lambda: None, q, None, lambda: None)
+    sink.close()
+    files = sorted(str(p.resolve()) for p in tmp_path.glob("shard-*.bin"))
+    assert files and sorted(set(synced) & set(files)) == files

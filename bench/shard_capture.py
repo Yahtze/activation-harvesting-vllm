@@ -52,7 +52,12 @@ def main():
     )
     ap.add_argument("--out-dir", default="/tmp/harvest/shards")
     ap.add_argument("--fsync", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--direct", action="store_true", help="O_DIRECT shard writes")
+    ap.add_argument(
+        "--direct",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="O_DIRECT shard writes",
+    )
     ap.add_argument(
         "--keep", action="store_true", help="keep the shards (needed for read_shards.py)"
     )
